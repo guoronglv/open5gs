@@ -104,7 +104,8 @@ Settings: `WEB_BIND` (e.g. `127.0.0.1` for local only), `WEB_PORT`, `WEB_TLS=0` 
 plain HTTP, `NTN_WEB=0` to disable. Open TCP/5000 in the host firewall if one is enabled.
 
 * **Subscribers** (`签约用户`): edits `data/epc.db` directly (IMSI, encrypted Ki/OPc,
-  IMS `MSISDN`, 5G slice `SST`/`SD`, allowed APNs/TACs, AMBR); running daemons pick up
+  IMS `MSISDN`, 5G slice `SST`/`SD`, extra slices, per-DNN QoS/PCC, IMS IFC,
+  allowed APNs/TACs, AMBR); running daemons pick up
   changes automatically (~1 s background SQLite sync). Live UE control is split by RAT:
   4G/IoT paging and detach go to the MME admin API on `127.0.0.1:9091`, 5G paging and
   deregistration go to the AMF admin API on `127.0.0.1:9092`. Either NF being up is
@@ -123,6 +124,8 @@ plain HTTP, `NTN_WEB=0` to disable. Open TCP/5000 in the host firewall if one is
 `epc.db.sqn` SQN journal). Databases from the earlier 14-column standalone EPC
 migrate in place. Current subscriber rows also keep IMEISV, serving MME
 host/realm and purge flag, and 5G session lookup matches both SST and SD.
+Optional child tables store extra slices, per-DNN QoS/PCC rules and IMS IFC;
+empty child tables keep the original single-slice / APN-whitelist behaviour.
 `tests/data/make_legacy_epc_db.py` builds a legacy fixture for the migration test.
 
 ## Not covered by the automated checks

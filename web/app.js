@@ -926,8 +926,8 @@ function editor(action,id){
  ${field('amf','AMF',row.amf||'8000','required maxlength="4"')}
  ${field('qci','默认承载 QCI / 5QI',row.qci||'7','type="number" min="1" max="255" required')}
  ${edit?'':field('sqn','初始 SQN','000000000000','required maxlength="12"')}
- ${field('slice_sst','5G 切片 SST',row.slice_sst||'1','type="number" min="1" max="255" required')}
- ${field('slice_sd','5G 切片 SD（可选）',row.slice_sd||'','pattern="[0-9a-fA-F]{6}" maxlength="6" placeholder="留空或 6 位十六进制"')}
+ ${field('slice_sst','默认 5G 切片 SST',row.slice_sst||'1','type="number" min="1" max="255" required')}
+ ${field('slice_sd','默认 5G 切片 SD（可选）',row.slice_sd||'','pattern="[0-9a-fA-F]{6}" maxlength="6" placeholder="留空或 6 位十六进制"')}
  ${select('enabled','签约状态',[['1','启用（允许附着）'],['0','停用（拒绝接入并下线）']],row.enabled==='0'?'0':'1')}
  ${field('allowed_apns','允许 DNN / APN 白名单',row.allowed_apns||'*','placeholder="* 或 internet;ims;iot"')}
  ${field('allowed_tacs','允许 TAC 白名单',row.allowed_tacs||'*','placeholder="* 或 301;302;0x0007"')}
@@ -935,7 +935,11 @@ function editor(action,id){
  ${field('ambr_dl','下行 AMBR (kbps)',dlDefault||'0','type="number" min="0" max="10000000"')}
  ${select('allocation','UE IP 分配',[['dynamic','动态分配'],['static','静态分配']],row.ip&&row.ip!=='dynamic'?'static':'dynamic')}
  ${field('ip','静态 IP',row.ip==='dynamic'?'':row.ip,'placeholder="IPv4、IPv6 或 IPv4,IPv6"')}
- <small class="wide">默认 SGi 子网 ${state.net} · 网关 ${state.gateway} · 多个 APN / TAC 请以分号 ; 分隔（* 表示不限）</small></div>`}
+ <label class="wide">额外 5G 切片<textarea name="extra_slices" maxlength="240" placeholder="SST|SD，多项用分号分隔，例如 2|aabbcc;3|">${esc(row.extra_slices||'')}</textarea></label>
+ <label class="wide">按 DNN 的会话 QoS<textarea name="sessions" maxlength="800" placeholder="SST|SD|DNN|QCI|ARP|上行kbps|下行kbps，例如 1|010203|internet|9|8|512|1024">${esc(row.sessions||'')}</textarea></label>
+ <label class="wide">PCC 规则<textarea name="pcc_rules" maxlength="1600" placeholder="SST|SD|DNN|规则ID|QCI|优先级|流描述，例如 1|010203|internet|allow-all|9|10|permit out ip from any to assigned">${esc(row.pcc_rules||'')}</textarea></label>
+ <label class="wide">IMS IFC<textarea name="ifc" maxlength="1600" placeholder="优先级|应用服务器|默认处理|SIP方法，例如 10|sip:as.ims.example:6060|0|INVITE">${esc(row.ifc||'')}</textarea></label>
+ <small class="wide">默认 SGi 子网 ${state.net} · 网关 ${state.gateway} · 多个 APN / TAC 请以分号 ; 分隔（* 表示不限）。额外切片、DNN QoS、PCC、IFC 留空时沿用上面的默认切片与统一 QCI/AMBR。</small></div>`}
  <div class="error"></div><div class="row"><div class="spacer"></div><button type="button" data-action="close">取消</button><button class="primary" style="${remove?'background:#d43549;border-color:#d43549':''}">${remove?'确认删除':'保存'}</button></div>`
  if(!remove){
   const {allocation,ip}=form.elements

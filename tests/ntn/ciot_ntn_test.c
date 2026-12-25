@@ -194,6 +194,78 @@ static void test_secretbox_and_sqlite_dbi(void)
     }
     NTN_ASSERT(found_iot);
     ogs_subscription_data_free(&sub_5g);
+
+    /* Multi-slice, per-DNN QoS/PCC and IMS IFC child tables */
+    NTN_ASSERT(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    NTN_ASSERT(sqlite3_exec(raw,
+            "INSERT INTO subscriber_slices(imsi,sst,sd,is_default) VALUES"
+            "('901700000000001',1,'010203',1),"
+            "('901700000000001',2,'aabbcc',0);"
+            "INSERT INTO subscriber_sessions("
+            "imsi,sst,sd,dnn,qci,arp_priority,ambr_ul_kbps,ambr_dl_kbps) VALUES"
+            "('901700000000001',1,'010203','internet',8,8,256,512),"
+            "('901700000000001',2,'aabbcc','iot',9,8,64,128);"
+            "INSERT INTO subscriber_pcc_rules("
+            "imsi,sst,sd,dnn,rule_id,qci,precedence,flow) VALUES"
+            "('901700000000001',1,'010203','internet','allow-web',8,10,"
+            "'permit out ip from any to assigned');"
+            "INSERT INTO subscriber_ifc("
+            "imsi,priority,server_name,default_handling,method) VALUES"
+            "('901700000000001',10,'sip:as.ims.example:6060',0,'INVITE');",
+            NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(raw);
+    NTN_ASSERT(ogs_dbi_sqlite_sync(true) == OGS_OK);
+
+    memset(&sub_5g, 0, sizeof(sub_5g));
+    NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
+            "imsi-901700000000001", &sub_5g) == OGS_OK);
+    NTN_ASSERT(sub_5g.num_of_slice == 2);
+    NTN_ASSERT(sub_5g.slice[0].s_nssai.sst == 1);
+    NTN_ASSERT(sub_5g.slice[0].num_of_session == 1);
+    NTN_ASSERT(sub_5g.slice[0].session[0].name &&
+            strcmp(sub_5g.slice[0].session[0].name, "internet") == 0);
+    NTN_ASSERT(sub_5g.slice[0].session[0].qos.index == 8);
+    NTN_ASSERT(sub_5g.slice[1].s_nssai.sst == 2);
+    NTN_ASSERT(sub_5g.slice[1].s_nssai.sd.v ==
+            ogs_s_nssai_sd_from_string("aabbcc").v);
+    ogs_subscription_data_free(&sub_5g);
+
+    memset(&s_nssai, 0, sizeof(s_nssai));
+    s_nssai.sst = 2;
+    s_nssai.sd = ogs_s_nssai_sd_from_string("aabbcc");
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", &s_nssai, "iot", &sess) == OGS_OK);
+    NTN_ASSERT(sess.session.qos.index == 9);
+    OGS_SESSION_DATA_FREE(&sess);
+
+    s_nssai.sst = 1;
+    s_nssai.sd = ogs_s_nssai_sd_from_string("010203");
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", &s_nssai, "internet", &sess) == OGS_OK);
+    NTN_ASSERT(sess.session.qos.index == 8);
+    NTN_ASSERT(sess.num_of_pcc_rule == 1);
+    NTN_ASSERT(sess.pcc_rule[0].id &&
+            strcmp(sess.pcc_rule[0].id, "allow-web") == 0);
+    NTN_ASSERT(sess.pcc_rule[0].num_of_flow == 1);
+    OGS_SESSION_DATA_FREE(&sess);
+
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", &s_nssai, "ims", &sess) == OGS_ERROR);
+
+    memset(&ims, 0, sizeof(ims));
+    NTN_ASSERT(ogs_dbi_sqlite_ims_data("901700000000001", &ims) == OGS_OK);
+    NTN_ASSERT(ims.num_of_ifc == 1);
+    NTN_ASSERT(ims.ifc[0].priority == 10);
+    NTN_ASSERT(ims.ifc[0].application_server.server_name &&
+            strcmp(ims.ifc[0].application_server.server_name,
+                    "sip:as.ims.example:6060") == 0);
+    NTN_ASSERT(ims.ifc[0].trigger_point.num_of_spt == 1);
+    NTN_ASSERT(ims.ifc[0].trigger_point.spt[0].method &&
+            strcmp(ims.ifc[0].trigger_point.spt[0].method, "INVITE") == 0);
+    ogs_ims_data_free(&ims);
 }
 
 static void test_cp_rohc_and_rate_ctrl(void)

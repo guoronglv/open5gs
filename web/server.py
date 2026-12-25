@@ -218,6 +218,52 @@ CREATE TABLE IF NOT EXISTS core_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS subscriber_slices (
+  imsi TEXT NOT NULL,
+  sst INTEGER NOT NULL,
+  sd TEXT NOT NULL DEFAULT '',
+  is_default INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (imsi, sst, sd)
+);
+CREATE TABLE IF NOT EXISTS subscriber_sessions (
+  imsi TEXT NOT NULL,
+  sst INTEGER NOT NULL,
+  sd TEXT NOT NULL DEFAULT '',
+  dnn TEXT NOT NULL,
+  qci INTEGER NOT NULL DEFAULT 9,
+  arp_priority INTEGER NOT NULL DEFAULT 8,
+  arp_preempt_cap INTEGER NOT NULL DEFAULT 1,
+  arp_preempt_vuln INTEGER NOT NULL DEFAULT 1,
+  ambr_ul_kbps INTEGER NOT NULL DEFAULT 0,
+  ambr_dl_kbps INTEGER NOT NULL DEFAULT 0,
+  session_type INTEGER NOT NULL DEFAULT 3,
+  ip_alloc TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (imsi, sst, sd, dnn)
+);
+CREATE TABLE IF NOT EXISTS subscriber_pcc_rules (
+  imsi TEXT NOT NULL,
+  sst INTEGER NOT NULL,
+  sd TEXT NOT NULL DEFAULT '',
+  dnn TEXT NOT NULL,
+  rule_id TEXT NOT NULL,
+  qci INTEGER NOT NULL DEFAULT 9,
+  precedence INTEGER NOT NULL DEFAULT 255,
+  flow TEXT NOT NULL DEFAULT '',
+  flow_direction INTEGER NOT NULL DEFAULT 3,
+  mbr_ul_kbps INTEGER NOT NULL DEFAULT 0,
+  mbr_dl_kbps INTEGER NOT NULL DEFAULT 0,
+  gbr_ul_kbps INTEGER NOT NULL DEFAULT 0,
+  gbr_dl_kbps INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (imsi, sst, sd, dnn, rule_id)
+);
+CREATE TABLE IF NOT EXISTS subscriber_ifc (
+  imsi TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  server_name TEXT NOT NULL,
+  default_handling INTEGER NOT NULL DEFAULT 0,
+  method TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (imsi, priority)
+);
 '''
 
 
@@ -1326,6 +1372,241 @@ def exclusive(path):
         yield
 
 
+def _split_model_records(text):
+    return [part.strip() for part in (text or '').replace('\n', ';').split(';') if part.strip()]
+
+
+def parse_extra_slices(text):
+    rows = []
+    seen = set()
+    for item in _split_model_records(text):
+        parts = item.split('|')
+        if len(parts) != 2:
+            raise ValueError('额外切片格式须为 SST|SD，多项用分号分隔')
+        sst, sd = parts[0].strip(), parts[1].strip().lower()
+        if not re.fullmatch(r'[0-9]{1,3}', sst) or not 1 <= int(sst) <= 255:
+            raise ValueError('额外切片 SST 范围为 1–255')
+        if sd and not re.fullmatch(r'[0-9a-f]{6}', sd):
+            raise ValueError('额外切片 SD 须为 6 位十六进制')
+        key = (int(sst), sd)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(key)
+    if len(rows) > 7:
+        raise ValueError('每个用户最多 8 个切片')
+    return rows
+
+
+def parse_session_rows(text):
+    rows = []
+    per_slice = {}
+    for item in _split_model_records(text):
+        parts = item.split('|')
+        if len(parts) != 7:
+            raise ValueError('DNN 会话格式须为 SST|SD|DNN|QCI|ARP|上行kbps|下行kbps')
+        sst, sd, dnn, qci, arp, ul_s, dl_s = [p.strip() for p in parts]
+        sd = sd.lower()
+        if not re.fullmatch(r'[0-9]{1,3}', sst) or not 1 <= int(sst) <= 255:
+            raise ValueError('会话切片 SST 范围为 1–255')
+        if sd and not re.fullmatch(r'[0-9a-f]{6}', sd):
+            raise ValueError('会话切片 SD 须为 6 位十六进制')
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', dnn):
+            raise ValueError('DNN / APN 名称无效')
+        if not re.fullmatch(r'[0-9]{1,3}', qci) or not 1 <= int(qci) <= 255:
+            raise ValueError('会话 QCI / 5QI 范围为 1–255')
+        if not re.fullmatch(r'[0-9]{1,2}', arp) or not 1 <= int(arp) <= 15:
+            raise ValueError('ARP 优先级范围为 1–15')
+        if not re.fullmatch(r'[0-9]{1,8}', ul_s) or not re.fullmatch(r'[0-9]{1,8}', dl_s):
+            raise ValueError('会话 AMBR 须为非负整数 kbps')
+        key = (int(sst), sd)
+        per_slice[key] = per_slice.get(key, 0) + 1
+        if per_slice[key] > 4:
+            raise ValueError('每个切片最多 4 个 DNN 会话')
+        rows.append((int(sst), sd, dnn, int(qci), int(arp), int(ul_s), int(dl_s)))
+    return rows
+
+
+def parse_pcc_rows(text):
+    rows = []
+    per_dnn = {}
+    for item in _split_model_records(text):
+        parts = item.split('|', 6)
+        if len(parts) != 7:
+            raise ValueError('PCC 规则格式须为 SST|SD|DNN|规则ID|QCI|优先级|流描述')
+        sst, sd, dnn, rule_id, qci, precedence, flow = [p.strip() for p in parts]
+        sd = sd.lower()
+        if not re.fullmatch(r'[0-9]{1,3}', sst) or not 1 <= int(sst) <= 255:
+            raise ValueError('PCC 切片 SST 范围为 1–255')
+        if sd and not re.fullmatch(r'[0-9a-f]{6}', sd):
+            raise ValueError('PCC 切片 SD 须为 6 位十六进制')
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', dnn):
+            raise ValueError('PCC DNN 名称无效')
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,48}', rule_id):
+            raise ValueError('PCC 规则 ID 无效')
+        if not re.fullmatch(r'[0-9]{1,3}', qci) or not 1 <= int(qci) <= 255:
+            raise ValueError('PCC QCI / 5QI 范围为 1–255')
+        if not re.fullmatch(r'[0-9]{1,5}', precedence):
+            raise ValueError('PCC 优先级须为整数')
+        if not flow or len(flow) > 160:
+            raise ValueError('PCC 流描述不能为空且不超过 160 字符')
+        key = (int(sst), sd, dnn.lower())
+        per_dnn[key] = per_dnn.get(key, 0) + 1
+        if per_dnn[key] > 8:
+            raise ValueError('每个 DNN 最多 8 条 PCC 规则')
+        rows.append((int(sst), sd, dnn, rule_id, int(qci), int(precedence), flow))
+    return rows
+
+
+def parse_ifc_rows(text):
+    rows = []
+    seen = set()
+    for item in _split_model_records(text):
+        parts = item.split('|', 3)
+        if len(parts) != 4:
+            raise ValueError('IFC 格式须为 优先级|AS地址|默认处理|SIP方法')
+        priority, server, handling, method = [p.strip() for p in parts]
+        if not re.fullmatch(r'[0-9]{1,5}', priority):
+            raise ValueError('IFC 优先级须为整数')
+        if not server or len(server) > 128:
+            raise ValueError('IFC 应用服务器地址无效')
+        if handling not in ('0', '1'):
+            raise ValueError('IFC 默认处理须为 0 或 1')
+        if method and not re.fullmatch(r'[A-Za-z]{1,16}', method):
+            raise ValueError('IFC SIP 方法无效')
+        if int(priority) in seen:
+            raise ValueError('IFC 优先级不能重复')
+        seen.add(int(priority))
+        rows.append((int(priority), server, int(handling), method.upper()))
+    if len(rows) > 20:
+        raise ValueError('每个用户最多 20 条 IFC')
+    return rows
+
+
+def empty_sub_model():
+    return {'extra_slices': '', 'sessions': '', 'pcc_rules': '', 'ifc': ''}
+
+
+def load_all_sub_models(conn):
+    models = {}
+
+    def bucket(imsi):
+        return models.setdefault(imsi, empty_sub_model())
+
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'subscriber_slices' in tables:
+        grouped = {}
+        for row in conn.execute(
+                'SELECT imsi,sst,sd,is_default FROM subscriber_slices '
+                'ORDER BY is_default DESC, sst, sd'):
+            if int(row['is_default'] or 0):
+                continue
+            grouped.setdefault(row['imsi'], []).append(
+                '{}|{}'.format(int(row['sst']), str(row['sd'] or '')))
+        for imsi, items in grouped.items():
+            bucket(imsi)['extra_slices'] = ';'.join(items)
+    if 'subscriber_sessions' in tables:
+        grouped = {}
+        for row in conn.execute(
+                'SELECT imsi,sst,sd,dnn,qci,arp_priority,ambr_ul_kbps,ambr_dl_kbps '
+                'FROM subscriber_sessions ORDER BY sst, sd, dnn'):
+            grouped.setdefault(row['imsi'], []).append(
+                '{}|{}|{}|{}|{}|{}|{}'.format(
+                    int(row['sst']), str(row['sd'] or ''), row['dnn'],
+                    int(row['qci']), int(row['arp_priority']),
+                    int(row['ambr_ul_kbps']), int(row['ambr_dl_kbps'])))
+        for imsi, items in grouped.items():
+            bucket(imsi)['sessions'] = ';'.join(items)
+    if 'subscriber_pcc_rules' in tables:
+        grouped = {}
+        for row in conn.execute(
+                'SELECT imsi,sst,sd,dnn,rule_id,qci,precedence,flow '
+                'FROM subscriber_pcc_rules ORDER BY sst, sd, dnn, precedence'):
+            grouped.setdefault(row['imsi'], []).append(
+                '{}|{}|{}|{}|{}|{}|{}'.format(
+                    int(row['sst']), str(row['sd'] or ''), row['dnn'],
+                    row['rule_id'], int(row['qci']), int(row['precedence']),
+                    row['flow'] or ''))
+        for imsi, items in grouped.items():
+            bucket(imsi)['pcc_rules'] = ';'.join(items)
+    if 'subscriber_ifc' in tables:
+        grouped = {}
+        for row in conn.execute(
+                'SELECT imsi,priority,server_name,default_handling,method '
+                'FROM subscriber_ifc ORDER BY priority'):
+            grouped.setdefault(row['imsi'], []).append(
+                '{}|{}|{}|{}'.format(
+                    int(row['priority']), row['server_name'],
+                    int(row['default_handling'] or 0), row['method'] or ''))
+        for imsi, items in grouped.items():
+            bucket(imsi)['ifc'] = ';'.join(items)
+    return models
+
+
+def delete_sub_model(conn, imsi):
+    for table in ('subscriber_slices', 'subscriber_sessions',
+                  'subscriber_pcc_rules', 'subscriber_ifc'):
+        conn.execute('DELETE FROM {} WHERE imsi=?'.format(table), (imsi,))
+
+
+def purge_orphan_sub_models(conn):
+    for table in ('subscriber_slices', 'subscriber_sessions',
+                  'subscriber_pcc_rules', 'subscriber_ifc'):
+        conn.execute(
+            'DELETE FROM {} WHERE imsi NOT IN (SELECT imsi FROM subscribers)'.format(table))
+
+
+def save_sub_model(conn, imsi, data, default_sst, default_sd, previous):
+    previous = previous or empty_sub_model()
+    extra_text = data['extra_slices'] if 'extra_slices' in data else previous.get('extra_slices', '')
+    sess_text = data['sessions'] if 'sessions' in data else previous.get('sessions', '')
+    pcc_text = data['pcc_rules'] if 'pcc_rules' in data else previous.get('pcc_rules', '')
+    ifc_text = data['ifc'] if 'ifc' in data else previous.get('ifc', '')
+    extra_rows = parse_extra_slices(extra_text)
+    sess_rows = parse_session_rows(sess_text)
+    pcc_rows = parse_pcc_rows(pcc_text)
+    ifc_rows = parse_ifc_rows(ifc_text)
+
+    delete_sub_model(conn, imsi)
+    if extra_rows:
+        conn.execute(
+            'INSERT INTO subscriber_slices(imsi,sst,sd,is_default) VALUES(?,?,?,1)',
+            (imsi, int(default_sst or 1), str(default_sd or '')))
+        for sst, sd in extra_rows:
+            if sst == int(default_sst or 1) and sd == str(default_sd or ''):
+                continue
+            conn.execute(
+                'INSERT INTO subscriber_slices(imsi,sst,sd,is_default) VALUES(?,?,?,0)',
+                (imsi, sst, sd))
+    for sst, sd, dnn, qci, arp, ul_kbps, dl_kbps in sess_rows:
+        conn.execute(
+            'INSERT INTO subscriber_sessions('
+            'imsi,sst,sd,dnn,qci,arp_priority,ambr_ul_kbps,ambr_dl_kbps) '
+            'VALUES(?,?,?,?,?,?,?,?)',
+            (imsi, sst, sd, dnn, qci, arp, ul_kbps, dl_kbps))
+    for sst, sd, dnn, rule_id, qci, precedence, flow in pcc_rows:
+        conn.execute(
+            'INSERT INTO subscriber_pcc_rules('
+            'imsi,sst,sd,dnn,rule_id,qci,precedence,flow) '
+            'VALUES(?,?,?,?,?,?,?,?)',
+            (imsi, sst, sd, dnn, rule_id, qci, precedence, flow))
+    for priority, server, handling, method in ifc_rows:
+        conn.execute(
+            'INSERT INTO subscriber_ifc(imsi,priority,server_name,default_handling,method) '
+            'VALUES(?,?,?,?,?)',
+            (imsi, priority, server, handling, method))
+    return {
+        'extra_slices': ';'.join('{}|{}'.format(sst, sd) for sst, sd in extra_rows),
+        'sessions': ';'.join(
+            '{}|{}|{}|{}|{}|{}|{}'.format(*row) for row in sess_rows),
+        'pcc_rules': ';'.join(
+            '{}|{}|{}|{}|{}|{}|{}'.format(*row) for row in pcc_rows),
+        'ifc': ';'.join(
+            '{}|{}|{}|{}'.format(*row) for row in ifc_rows),
+    }
+
+
 class Database:
     def __init__(self, db_path=None):
         self.demo = db_path is None
@@ -1339,6 +1620,7 @@ class Database:
         self.amf_online = False
         self.apn_profiles = []
         self.rows = {}
+        self.sub_model = {}
         self.signature = None
         self._migrated_path = None
         self.path = None if db_path is None else Path(db_path)
@@ -1576,6 +1858,7 @@ class Database:
                         str(item['slice_sd'] or ''),
                     )
             self.ntn_extras = ntn_extras
+            self.sub_model = load_all_sub_models(conn)
             self._migrated_path = self.path
             self.rows, self.signature = rows, self._db_signature()
         finally:
@@ -1599,6 +1882,11 @@ class Database:
                 item['msisdn'] = ''
                 item['slice_sst'] = '1'
                 item['slice_sd'] = ''
+            model = getattr(self, 'sub_model', {}).get(full[2], empty_sub_model())
+            item['extra_slices'] = model.get('extra_slices', '')
+            item['sessions'] = model.get('sessions', '')
+            item['pcc_rules'] = model.get('pcc_rules', '')
+            item['ifc'] = model.get('ifc', '')
             result.append(item)
         return result
 
@@ -1625,10 +1913,13 @@ class Database:
                 raise ValueError('签约用户不存在')
             rows = self.rows.copy()
             ntn_extras = dict(getattr(self, 'ntn_extras', {}))
+            sub_model = dict(getattr(self, 'sub_model', {}))
             validated_row = None
+            pending_model = None
             if action == 'delete':
                 del rows[imsi]
                 ntn_extras.pop(imsi, None)
+                sub_model.pop(imsi, None)
             elif action == 'toggle':
                 prev_full = previous if len(previous) == 14 else (previous[:10] + list(DEFAULT_EXT))
                 next_en = '0' if prev_full[13] == '1' else '1'
@@ -1686,6 +1977,16 @@ class Database:
                 if sd_in and not re.fullmatch(r'[0-9a-fA-F]{6}', sd_in):
                     raise ValueError('5G 切片 SD 须为 6 位十六进制')
                 ntn_extras[imsi] = (msisdn_in.lstrip('+'), int(sst_raw), sd_in.lower())
+                pending_model = {
+                    'extra_slices': data.get('extra_slices', sub_model.get(imsi, empty_sub_model())['extra_slices']),
+                    'sessions': data.get('sessions', sub_model.get(imsi, empty_sub_model())['sessions']),
+                    'pcc_rules': data.get('pcc_rules', sub_model.get(imsi, empty_sub_model())['pcc_rules']),
+                    'ifc': data.get('ifc', sub_model.get(imsi, empty_sub_model())['ifc']),
+                }
+                parse_extra_slices(pending_model['extra_slices'])
+                parse_session_rows(pending_model['sessions'])
+                parse_pcc_rows(pending_model['pcc_rules'])
+                parse_ifc_rows(pending_model['ifc'])
             else:
                 raise ValueError('操作无效')
             if not self.demo:
@@ -1716,6 +2017,14 @@ class Database:
                              wrap_hex_secret(master, full[5]), full[6], full[7], int(full[8]),
                              full[9], full[10], full[11], full[12], 0 if full[13] == '0' else 1,
                              nx[0], int(nx[1]), nx[2], rt[0], rt[1], rt[2], rt[3]))
+                    if action == 'delete':
+                        delete_sub_model(conn, imsi)
+                    elif pending_model is not None:
+                        nx = ntn_extras.get(imsi, ('', 1, ''))
+                        sub_model[imsi] = save_sub_model(
+                            conn, imsi, pending_model, nx[1], nx[2],
+                            sub_model.get(imsi))
+                    purge_orphan_sub_models(conn)
                     conn.commit()
                 except Exception:
                     conn.rollback()
@@ -1727,8 +2036,24 @@ class Database:
                 if self.locked:
                     should_detach = (action == 'delete') or (validated_row is not None and validated_row[13] == '0')
                     self._sync_core_subscribers(action, imsi, should_detach=should_detach)
+            if self.demo and pending_model is not None:
+                sub_model[imsi] = {
+                    'extra_slices': ';'.join(
+                        '{}|{}'.format(sst, sd)
+                        for sst, sd in parse_extra_slices(pending_model['extra_slices'])),
+                    'sessions': ';'.join(
+                        '{}|{}|{}|{}|{}|{}|{}'.format(*row)
+                        for row in parse_session_rows(pending_model['sessions'])),
+                    'pcc_rules': ';'.join(
+                        '{}|{}|{}|{}|{}|{}|{}'.format(*row)
+                        for row in parse_pcc_rows(pending_model['pcc_rules'])),
+                    'ifc': ';'.join(
+                        '{}|{}|{}|{}'.format(*row)
+                        for row in parse_ifc_rows(pending_model['ifc'])),
+                }
             self.rows = rows
             self.ntn_extras = ntn_extras
+            self.sub_model = sub_model
 
     def _sync_core_subscribers(self, action, imsi, should_detach=False):
         if not self.probe_admin():

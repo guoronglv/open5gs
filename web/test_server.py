@@ -499,6 +499,25 @@ class ConsoleTests(unittest.TestCase):
             mon.update(now + 2)
             self.assertEqual(mon.state['users'][0][3:], ['75', 200, 300])
 
+    def test_demo_subscriber_model_extras_roundtrip(self):
+        data = dict(
+            self.data,
+            extra_slices='2|aabbcc',
+            sessions='1||internet|8|8|256|512',
+            pcc_rules='1||internet|allow-web|8|10|permit out ip from any to assigned',
+            ifc='10|sip:as.ims.example:6060|0|INVITE')
+        self.db.change(data)
+        pub = [p for p in self.db.public() if p['imsi'] == data['imsi']][0]
+        self.assertEqual(pub['extra_slices'], '2|aabbcc')
+        self.assertIn('internet|8|8|256|512', pub['sessions'])
+        self.assertIn('allow-web', pub['pcc_rules'])
+        self.assertIn('INVITE', pub['ifc'])
+        self.db.change(dict(data, action='edit', key='', op='', name='仪表-02'))
+        pub = [p for p in self.db.public() if p['imsi'] == data['imsi']][0]
+        self.assertEqual(pub['extra_slices'], '2|aabbcc')
+        with self.assertRaises(ValueError):
+            self.db.change(dict(data, action='edit', key='', op='', extra_slices='bad'))
+
     def test_open5gs_ntn_ims_and_5g_columns_roundtrip(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'epc.db'
@@ -545,6 +564,25 @@ class ConsoleTests(unittest.TestCase):
                 finally:
                     conn.close()
                 self.assertEqual(tuple(row), ('1234567890123456', 'mme.local', 'epc.local', 1))
+                db.change(dict(
+                    sub, action='edit', key='', op='',
+                    extra_slices='2|aabbcc',
+                    sessions='1|010203|internet|8|8|256|512;2|aabbcc|iot|9|8|64|128',
+                    pcc_rules='1|010203|internet|allow-web|8|10|permit out ip from any to assigned',
+                    ifc='10|sip:as.ims.example:6060|0|INVITE'))
+                db.signature = None
+                db.read()
+                pub = [p for p in db.public() if p['imsi'] == '901700000000001'][0]
+                self.assertEqual(pub['extra_slices'], '2|aabbcc')
+                self.assertIn('internet|8|8|256|512', pub['sessions'])
+                self.assertIn('allow-web', pub['pcc_rules'])
+                self.assertIn('sip:as.ims.example:6060', pub['ifc'])
+                db.change(dict(sub, action='edit', key='', op='', name='LEO-Phone-keep2'))
+                db.signature = None
+                db.read()
+                pub = [p for p in db.public() if p['imsi'] == '901700000000001'][0]
+                self.assertEqual(pub['extra_slices'], '2|aabbcc')
+                self.assertIn('allow-web', pub['pcc_rules'])
 
             snap = Path(folder) / 'status.tsv'
             mon = server.Monitor(db, snap)
