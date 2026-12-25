@@ -6,7 +6,8 @@ ciot_ntn_test_exe = executable('ciot-ntn-test',
     dependencies : [libcore_dep,
                     libcrypt_dep,
                     libdbi_dep,
-                    libciot_dep])
+                    libciot_dep,
+                    dependency('sqlite3')])
 
 test('ciot-ntn', ciot_ntn_test_exe, is_parallel : false, suite : 'ntn')
 

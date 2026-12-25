@@ -121,8 +121,9 @@ plain HTTP, `NTN_WEB=0` to disable. Open TCP/5000 in the host firewall if one is
 
 `data/epc.db` is the encrypted SQLite store (`epc.db.key` master key,
 `epc.db.sqn` SQN journal). Databases from the earlier 14-column standalone EPC
-migrate in place to the 17-column schema. `tests/data/make_legacy_epc_db.py`
-builds such a legacy fixture for the migration test.
+migrate in place. Current subscriber rows also keep IMEISV, serving MME
+host/realm and purge flag, and 5G session lookup matches both SST and SD.
+`tests/data/make_legacy_epc_db.py` builds a legacy fixture for the migration test.
 
 ## Not covered by the automated checks
 

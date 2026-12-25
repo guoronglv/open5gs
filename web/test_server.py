@@ -527,6 +527,24 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(pub['slice_sst'], '1')
                 self.assertEqual(pub['slice_sd'], '010203')
                 self.assertEqual(pub['ambr'], '1024:2048')
+                conn = server.open_epc_db(path)
+                try:
+                    conn.execute(
+                        "UPDATE subscribers SET imeisv=?, mme_host=?, mme_realm=?, purge_flag=? "
+                        "WHERE imsi=?",
+                        ('1234567890123456', 'mme.local', 'epc.local', 1, '901700000000001'))
+                    conn.commit()
+                finally:
+                    conn.close()
+                db.change(dict(sub, action='edit', key='', op='', name='LEO-Phone-keep'))
+                conn = server.open_epc_db(path)
+                try:
+                    row = conn.execute(
+                        'SELECT imeisv,mme_host,mme_realm,purge_flag FROM subscribers WHERE imsi=?',
+                        ('901700000000001',)).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(tuple(row), ('1234567890123456', 'mme.local', 'epc.local', 1))
 
             snap = Path(folder) / 'status.tsv'
             mon = server.Monitor(db, snap)

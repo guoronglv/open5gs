@@ -67,6 +67,11 @@ typedef struct ogs_sqlite_sub_s {
     uint8_t slice_sst;
     char slice_sd[8];
     bool enabled;
+
+    char imeisv[OGS_MAX_IMEISV_BCD_LEN + 1];
+    char mme_host[OGS_MAX_FQDN_LEN + 1];
+    char mme_realm[OGS_MAX_FQDN_LEN + 1];
+    bool purge_flag;
 } ogs_sqlite_sub_t;
 
 typedef struct ogs_sqlite_shard_s {
@@ -668,6 +673,73 @@ static bool sqlite_exec_simple(sqlite3 *db, const char *sql)
     return rc == SQLITE_OK;
 }
 
+static bool sqlite_table_has_column(sqlite3 *db, const char *table, const char *column)
+{
+    sqlite3_stmt *stmt = NULL;
+    char sql[128];
+    bool found = false;
+
+    ogs_snprintf(sql, sizeof(sql), "PRAGMA table_info(%s);", table);
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(stmt, 1);
+        if (name && strcmp(name, column) == 0) {
+            found = true;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+static void migrate_legacy_eir_table(sqlite3 *db)
+{
+    if (!sqlite_table_has_column(db, "eir", "imei") ||
+            sqlite_table_has_column(db, "eir", "pei"))
+        return;
+
+    sqlite_exec_simple(db,
+            "CREATE TABLE IF NOT EXISTS eir_ntn ("
+            "pei TEXT NOT NULL,"
+            "supi TEXT NOT NULL DEFAULT '',"
+            "status TEXT NOT NULL,"
+            "PRIMARY KEY (pei, supi));");
+    sqlite_exec_simple(db,
+            "INSERT OR IGNORE INTO eir_ntn(pei, supi, status) "
+            "SELECT imei, CASE WHEN imsi IS NULL THEN '' ELSE imsi END, "
+            "CASE status "
+            "WHEN 1 THEN 'WHITELISTED' "
+            "WHEN 2 THEN 'BLACKLISTED' "
+            "WHEN 3 THEN 'GREYLISTED' "
+            "ELSE CAST(status AS TEXT) END "
+            "FROM eir;");
+    sqlite_exec_simple(db, "DROP TABLE eir;");
+    sqlite_exec_simple(db, "ALTER TABLE eir_ntn RENAME TO eir;");
+}
+
+static void migrate_legacy_sms_queue(sqlite3 *db)
+{
+    if (!sqlite_table_has_column(db, "sms_queue", "text") ||
+            sqlite_table_has_column(db, "sms_queue", "body"))
+        return;
+
+    sqlite_exec_simple(db,
+            "CREATE TABLE IF NOT EXISTS sms_queue_ntn ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "from_imsi TEXT NOT NULL,"
+            "to_imsi TEXT NOT NULL,"
+            "dest TEXT NOT NULL,"
+            "body TEXT NOT NULL,"
+            "state TEXT NOT NULL,"
+            "created_at INTEGER NOT NULL);");
+    sqlite_exec_simple(db,
+            "INSERT INTO sms_queue_ntn(id, from_imsi, to_imsi, dest, body, state, created_at) "
+            "SELECT id, from_imsi, to_imsi, dest, text, state, ts FROM sms_queue;");
+    sqlite_exec_simple(db, "DROP TABLE sms_queue;");
+    sqlite_exec_simple(db, "ALTER TABLE sms_queue_ntn RENAME TO sms_queue;");
+}
+
 static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
 {
     sqlite3 *db = NULL;
@@ -712,7 +784,11 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
             "enabled INTEGER NOT NULL DEFAULT 1,"
             "msisdn TEXT NOT NULL DEFAULT '',"
             "slice_sst INTEGER NOT NULL DEFAULT 1,"
-            "slice_sd TEXT NOT NULL DEFAULT '');"
+            "slice_sd TEXT NOT NULL DEFAULT '',"
+            "imeisv TEXT NOT NULL DEFAULT '',"
+            "mme_host TEXT NOT NULL DEFAULT '',"
+            "mme_realm TEXT NOT NULL DEFAULT '',"
+            "purge_flag INTEGER NOT NULL DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS web_users ("
             "name TEXT PRIMARY KEY,"
             "role TEXT NOT NULL,"
@@ -752,7 +828,49 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
             "dest TEXT NOT NULL,"
             "body TEXT NOT NULL,"
             "state TEXT NOT NULL,"
-            "created_at INTEGER NOT NULL);")) {
+            "created_at INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS subscriber_slices ("
+            "imsi TEXT NOT NULL,"
+            "sst INTEGER NOT NULL,"
+            "sd TEXT NOT NULL DEFAULT '',"
+            "is_default INTEGER NOT NULL DEFAULT 0,"
+            "PRIMARY KEY (imsi, sst, sd));"
+            "CREATE TABLE IF NOT EXISTS subscriber_sessions ("
+            "imsi TEXT NOT NULL,"
+            "sst INTEGER NOT NULL,"
+            "sd TEXT NOT NULL DEFAULT '',"
+            "dnn TEXT NOT NULL,"
+            "qci INTEGER NOT NULL DEFAULT 9,"
+            "arp_priority INTEGER NOT NULL DEFAULT 8,"
+            "arp_preempt_cap INTEGER NOT NULL DEFAULT 1,"
+            "arp_preempt_vuln INTEGER NOT NULL DEFAULT 1,"
+            "ambr_ul_kbps INTEGER NOT NULL DEFAULT 0,"
+            "ambr_dl_kbps INTEGER NOT NULL DEFAULT 0,"
+            "session_type INTEGER NOT NULL DEFAULT 3,"
+            "ip_alloc TEXT NOT NULL DEFAULT '',"
+            "PRIMARY KEY (imsi, sst, sd, dnn));"
+            "CREATE TABLE IF NOT EXISTS subscriber_pcc_rules ("
+            "imsi TEXT NOT NULL,"
+            "sst INTEGER NOT NULL,"
+            "sd TEXT NOT NULL DEFAULT '',"
+            "dnn TEXT NOT NULL,"
+            "rule_id TEXT NOT NULL,"
+            "qci INTEGER NOT NULL DEFAULT 9,"
+            "precedence INTEGER NOT NULL DEFAULT 255,"
+            "flow TEXT NOT NULL DEFAULT '',"
+            "flow_direction INTEGER NOT NULL DEFAULT 3,"
+            "mbr_ul_kbps INTEGER NOT NULL DEFAULT 0,"
+            "mbr_dl_kbps INTEGER NOT NULL DEFAULT 0,"
+            "gbr_ul_kbps INTEGER NOT NULL DEFAULT 0,"
+            "gbr_dl_kbps INTEGER NOT NULL DEFAULT 0,"
+            "PRIMARY KEY (imsi, sst, sd, dnn, rule_id));"
+            "CREATE TABLE IF NOT EXISTS subscriber_ifc ("
+            "imsi TEXT NOT NULL,"
+            "priority INTEGER NOT NULL,"
+            "server_name TEXT NOT NULL,"
+            "default_handling INTEGER NOT NULL DEFAULT 0,"
+            "method TEXT NOT NULL DEFAULT '',"
+            "PRIMARY KEY (imsi, priority));")) {
         sqlite3_close(db);
         return false;
     }
@@ -764,6 +882,16 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
             "ALTER TABLE subscribers ADD COLUMN slice_sst INTEGER NOT NULL DEFAULT 1;");
     sqlite_exec_simple(db,
             "ALTER TABLE subscribers ADD COLUMN slice_sd TEXT NOT NULL DEFAULT '';");
+    sqlite_exec_simple(db,
+            "ALTER TABLE subscribers ADD COLUMN imeisv TEXT NOT NULL DEFAULT '';");
+    sqlite_exec_simple(db,
+            "ALTER TABLE subscribers ADD COLUMN mme_host TEXT NOT NULL DEFAULT '';");
+    sqlite_exec_simple(db,
+            "ALTER TABLE subscribers ADD COLUMN mme_realm TEXT NOT NULL DEFAULT '';");
+    sqlite_exec_simple(db,
+            "ALTER TABLE subscribers ADD COLUMN purge_flag INTEGER NOT NULL DEFAULT 0;");
+    migrate_legacy_eir_table(db);
+    migrate_legacy_sms_queue(db);
 
 #if !defined(_WIN32)
     chmod(path, 0600);
@@ -915,7 +1043,8 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
     const char *sql =
         "SELECT imsi, name, auth, key_hex, op_type, op_hex, amf, sqn, qci, "
         "ip_alloc, allowed_apns, allowed_tacs, ambr, enabled, "
-        "msisdn, slice_sst, slice_sd FROM subscribers;";
+        "msisdn, slice_sst, slice_sd, imeisv, mme_host, mme_realm, "
+        "purge_flag FROM subscribers;";
 
     if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db)) {
         ogs_error("Cannot open SQLite HSS/UDR database [%s]",
@@ -951,6 +1080,10 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
         const char *msisdn_s = (const char *)sqlite3_column_text(stmt, 14);
         int sst_val = sqlite3_column_int(stmt, 15);
         const char *sd_s = (const char *)sqlite3_column_text(stmt, 16);
+        const char *imeisv_s = (const char *)sqlite3_column_text(stmt, 17);
+        const char *mme_host_s = (const char *)sqlite3_column_text(stmt, 18);
+        const char *mme_realm_s = (const char *)sqlite3_column_text(stmt, 19);
+        int purge_val = sqlite3_column_int(stmt, 20);
 
         uint64_t imsi_u64 = 0, db_sqn = 0;
         char key_plain[65], op_plain[65];
@@ -1047,6 +1180,12 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
         parse_ambr_into_sub(ambr_s, sub);
         sub->slice_sst = (sst_val > 0 && sst_val <= 255) ? (uint8_t)sst_val : 1;
         ogs_cpystrn(sub->slice_sd, sd_s ? sd_s : "", sizeof(sub->slice_sd));
+        ogs_cpystrn(sub->imeisv, imeisv_s ? imeisv_s : "", sizeof(sub->imeisv));
+        ogs_cpystrn(sub->mme_host, mme_host_s ? mme_host_s : "",
+                sizeof(sub->mme_host));
+        ogs_cpystrn(sub->mme_realm, mme_realm_s ? mme_realm_s : "",
+                sizeof(sub->mme_realm));
+        sub->purge_flag = (purge_val != 0);
         sub->enabled = (enabled_val != 0);
 
         if (!existing)
@@ -1298,22 +1437,132 @@ int ogs_dbi_sqlite_increment_sqn(const char *supi)
     return OGS_OK;
 }
 
+static int persist_runtime_text(
+        const char *imsi_bcd, const char *column, const char *value)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char sql[128];
+    int rc;
+
+    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+        return OGS_ERROR;
+
+    ogs_snprintf(sql, sizeof(sql),
+            "UPDATE subscribers SET %s=?1 WHERE imsi=?2;", column);
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_close(db);
+        return OGS_ERROR;
+    }
+    sqlite3_bind_text(stmt, 1, value ? value : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, imsi_bcd, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return (rc == SQLITE_DONE) ? OGS_OK : OGS_ERROR;
+}
+
 int ogs_dbi_sqlite_update_imeisv(const char *supi, const char *imeisv)
 {
-    (void)supi;
-    (void)imeisv;
-    return OGS_OK;
+    const char *imsi_s;
+    uint64_t imsi_u64 = 0;
+    char imsi_bcd[16];
+    size_t sidx;
+    ogs_sqlite_sub_t *sub;
+
+    ogs_assert(supi);
+
+    imsi_s = strip_supi_prefix(supi);
+    if (!parse_imsi_u64(imsi_s, &imsi_u64))
+        return OGS_ERROR;
+
+    sidx = shard_for_imsi_u64(imsi_u64);
+    ogs_thread_mutex_lock(&g_sqlite_ctx.shards[sidx].mutex);
+    sub = find_sub_in_shard_locked(sidx, imsi_u64);
+    if (!sub) {
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+        return OGS_ERROR;
+    }
+    ogs_cpystrn(sub->imeisv, imeisv ? imeisv : "", sizeof(sub->imeisv));
+    ogs_cpystrn(imsi_bcd, sub->imsi, sizeof(imsi_bcd));
+    ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+
+    return persist_runtime_text(imsi_bcd, "imeisv", imeisv);
 }
 
 int ogs_dbi_sqlite_update_mme(
         const char *supi, const char *mme_host, const char *mme_realm,
         bool purge_flag)
 {
-    (void)supi;
-    (void)mme_host;
-    (void)mme_realm;
-    (void)purge_flag;
-    return OGS_OK;
+    const char *imsi_s;
+    uint64_t imsi_u64 = 0;
+    char imsi_bcd[16];
+    size_t sidx;
+    ogs_sqlite_sub_t *sub;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int rc;
+
+    ogs_assert(supi);
+
+    imsi_s = strip_supi_prefix(supi);
+    if (!parse_imsi_u64(imsi_s, &imsi_u64))
+        return OGS_ERROR;
+
+    sidx = shard_for_imsi_u64(imsi_u64);
+    ogs_thread_mutex_lock(&g_sqlite_ctx.shards[sidx].mutex);
+    sub = find_sub_in_shard_locked(sidx, imsi_u64);
+    if (!sub) {
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+        return OGS_ERROR;
+    }
+    ogs_cpystrn(sub->mme_host, mme_host ? mme_host : "", sizeof(sub->mme_host));
+    ogs_cpystrn(sub->mme_realm, mme_realm ? mme_realm : "",
+            sizeof(sub->mme_realm));
+    sub->purge_flag = purge_flag;
+    ogs_cpystrn(imsi_bcd, sub->imsi, sizeof(imsi_bcd));
+    ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+
+    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+        return OGS_ERROR;
+    rc = sqlite3_prepare_v2(db,
+            "UPDATE subscribers SET mme_host=?1, mme_realm=?2, purge_flag=?3 "
+            "WHERE imsi=?4;",
+            -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_close(db);
+        return OGS_ERROR;
+    }
+    sqlite3_bind_text(stmt, 1, mme_host ? mme_host : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, mme_realm ? mme_realm : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, purge_flag ? 1 : 0);
+    sqlite3_bind_text(stmt, 4, imsi_bcd, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return (rc == SQLITE_DONE) ? OGS_OK : OGS_ERROR;
+}
+
+static bool sqlite_slice_matches(
+        const ogs_sqlite_sub_t *sub, const ogs_s_nssai_t *s_nssai)
+{
+    ogs_uint24_t sd;
+
+    if (!s_nssai)
+        return true;
+    if (s_nssai->sst != (sub->slice_sst ? sub->slice_sst : 1))
+        return false;
+
+    sd.v = OGS_S_NSSAI_NO_SD_VALUE;
+    if (sub->slice_sd[0])
+        sd = ogs_s_nssai_sd_from_string(sub->slice_sd);
+
+    if (s_nssai->sd.v != OGS_S_NSSAI_NO_SD_VALUE &&
+            sd.v != OGS_S_NSSAI_NO_SD_VALUE &&
+            s_nssai->sd.v != sd.v)
+        return false;
+    return true;
 }
 
 static void populate_session_entry(
@@ -1342,6 +1591,10 @@ static void populate_session_entry(
             sess->ue_ip.ipv6 = true;
             memcpy(sess->ue_ip.addr6, sub->static_v6_addr, OGS_IPV6_LEN);
         }
+        if (sub->has_static_v4 && !sub->has_static_v6)
+            sess->session_type = OGS_PDU_SESSION_TYPE_IPV4;
+        else if (!sub->has_static_v4 && sub->has_static_v6)
+            sess->session_type = OGS_PDU_SESSION_TYPE_IPV6;
     }
 }
 
@@ -1416,17 +1669,22 @@ int ogs_dbi_sqlite_subscription_data(
             populate_session_entry(
                     &slice->session[slice->num_of_session++],
                     sub->allowed_apns[i], (uint8_t)sub->qci,
-                    ul_bps, dl_bps, (i == 0) ? sub : NULL, is_ims);
+                    ul_bps, dl_bps, sub, is_ims);
         }
     } else {
-        /* Wildcard '*' allows internet, srsapn (iot-EPC default), and ims */
+        /* Wildcard '*' allows internet, iot, srsapn and ims */
         populate_session_entry(
                 &slice->session[slice->num_of_session++],
                 "internet", (uint8_t)sub->qci, ul_bps, dl_bps, sub, false);
         if (slice->num_of_session < OGS_MAX_NUM_OF_SESS) {
             populate_session_entry(
                     &slice->session[slice->num_of_session++],
-                    "srsapn", (uint8_t)sub->qci, ul_bps, dl_bps, NULL, false);
+                    "iot", (uint8_t)sub->qci, ul_bps, dl_bps, sub, false);
+        }
+        if (slice->num_of_session < OGS_MAX_NUM_OF_SESS) {
+            populate_session_entry(
+                    &slice->session[slice->num_of_session++],
+                    "srsapn", (uint8_t)sub->qci, ul_bps, dl_bps, sub, false);
         }
     }
 
@@ -1439,6 +1697,11 @@ int ogs_dbi_sqlite_subscription_data(
     }
 
     subscription_data->num_of_slice = 1;
+    if (sub->mme_host[0])
+        subscription_data->mme_host = ogs_strdup(sub->mme_host);
+    if (sub->mme_realm[0])
+        subscription_data->mme_realm = ogs_strdup(sub->mme_realm);
+    subscription_data->purge_flag = sub->purge_flag;
     ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
     return OGS_OK;
 }
@@ -1458,6 +1721,8 @@ int ogs_dbi_sqlite_session_data(
     ogs_assert(dnn);
     ogs_assert(session_data);
 
+    ogs_dbi_sqlite_sync(false);
+
     imsi_s = strip_supi_prefix(supi);
     if (!parse_imsi_u64(imsi_s, &imsi_u64))
         return OGS_ERROR;
@@ -1470,8 +1735,7 @@ int ogs_dbi_sqlite_session_data(
         return OGS_ERROR;
     }
 
-    if (s_nssai && s_nssai->sst != 0 && sub->slice_sst != 0 &&
-            s_nssai->sst != sub->slice_sst) {
+    if (!sqlite_slice_matches(sub, s_nssai)) {
         ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
         return OGS_ERROR;
     }
@@ -1815,10 +2079,10 @@ int ogs_dbi_sqlite_upsert_subscriber(
         "(imsi,name,auth,key_hex,op_type,op_hex,amf,sqn,qci,ip_alloc,"
         "allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd) "
         "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17);" :
-        "INSERT OR REPLACE INTO subscribers "
-        "(imsi,name,auth,key_hex,op_type,op_hex,amf,sqn,qci,ip_alloc,"
-        "allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd) "
-        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17);";
+        "UPDATE subscribers SET "
+        "name=?2,auth=?3,key_hex=?4,op_type=?5,op_hex=?6,amf=?7,sqn=?8,qci=?9,"
+        "ip_alloc=?10,allowed_apns=?11,allowed_tacs=?12,ambr=?13,enabled=?14,"
+        "msisdn=?15,slice_sst=?16,slice_sd=?17 WHERE imsi=?1;";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -1845,6 +2109,8 @@ int ogs_dbi_sqlite_upsert_subscriber(
     sqlite3_bind_text(stmt, 17, spec->slice_sd, -1, SQLITE_TRANSIENT);
 
     rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE && !is_create && sqlite3_changes(db) <= 0)
+        rc = SQLITE_ERROR;
     sqlite3_finalize(stmt);
     sqlite3_close(db);
     secure_zero(enc_key, sizeof(enc_key));

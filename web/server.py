@@ -166,21 +166,26 @@ CREATE TABLE IF NOT EXISTS subscribers (
   enabled INTEGER NOT NULL DEFAULT 1,
   msisdn TEXT NOT NULL DEFAULT '',
   slice_sst INTEGER NOT NULL DEFAULT 1,
-  slice_sd TEXT NOT NULL DEFAULT ''
+  slice_sd TEXT NOT NULL DEFAULT '',
+  imeisv TEXT NOT NULL DEFAULT '',
+  mme_host TEXT NOT NULL DEFAULT '',
+  mme_realm TEXT NOT NULL DEFAULT '',
+  purge_flag INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS eir (
-  imei TEXT PRIMARY KEY,
-  imsi TEXT NOT NULL DEFAULT '',
-  status INTEGER NOT NULL DEFAULT 0
+  pei TEXT NOT NULL,
+  supi TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  PRIMARY KEY (pei, supi)
 );
 CREATE TABLE IF NOT EXISTS sms_queue (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   from_imsi TEXT NOT NULL,
   to_imsi TEXT NOT NULL,
   dest TEXT NOT NULL,
-  text TEXT NOT NULL,
+  body TEXT NOT NULL,
   state TEXT NOT NULL,
-  ts INTEGER NOT NULL
+  created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS web_users (
   name TEXT PRIMARY KEY,
@@ -251,6 +256,46 @@ def migrate_subscriber_secrets(conn, db_path):
     return master
 
 
+def _table_columns(conn, table):
+    return {r[1] for r in conn.execute('PRAGMA table_info(%s)' % table)}
+
+
+def migrate_legacy_eir(conn):
+    cols = _table_columns(conn, 'eir')
+    if 'imei' not in cols or 'pei' in cols:
+        return
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS eir_ntn ('
+        'pei TEXT NOT NULL, supi TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL, '
+        'PRIMARY KEY (pei, supi))')
+    status_map = {1: 'WHITELISTED', 2: 'BLACKLISTED', 3: 'GREYLISTED'}
+    for row in conn.execute('SELECT imei, imsi, status FROM eir'):
+        status = row[2]
+        if isinstance(status, int) or (isinstance(status, str) and status.isdigit()):
+            status = status_map.get(int(status), str(status))
+        conn.execute(
+            'INSERT OR IGNORE INTO eir_ntn(pei,supi,status) VALUES(?,?,?)',
+            (row[0], row[1] or '', status or 'WHITELISTED'))
+    conn.execute('DROP TABLE eir')
+    conn.execute('ALTER TABLE eir_ntn RENAME TO eir')
+
+
+def migrate_legacy_sms_queue(conn):
+    cols = _table_columns(conn, 'sms_queue')
+    if 'text' not in cols or 'body' in cols:
+        return
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS sms_queue_ntn ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT,'
+        'from_imsi TEXT NOT NULL, to_imsi TEXT NOT NULL, dest TEXT NOT NULL,'
+        'body TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL)')
+    conn.execute(
+        'INSERT INTO sms_queue_ntn(id,from_imsi,to_imsi,dest,body,state,created_at) '
+        'SELECT id,from_imsi,to_imsi,dest,text,state,ts FROM sms_queue')
+    conn.execute('DROP TABLE sms_queue')
+    conn.execute('ALTER TABLE sms_queue_ntn RENAME TO sms_queue')
+
+
 def open_epc_db(path, migrate=True):
     path = Path(path)
     if path.exists() and path.is_symlink():
@@ -273,6 +318,16 @@ def open_epc_db(path, migrate=True):
             conn.execute("ALTER TABLE subscribers ADD COLUMN slice_sst INTEGER NOT NULL DEFAULT 1")
         if 'slice_sd' not in cols:
             conn.execute("ALTER TABLE subscribers ADD COLUMN slice_sd TEXT NOT NULL DEFAULT ''")
+        if 'imeisv' not in cols:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN imeisv TEXT NOT NULL DEFAULT ''")
+        if 'mme_host' not in cols:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN mme_host TEXT NOT NULL DEFAULT ''")
+        if 'mme_realm' not in cols:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN mme_realm TEXT NOT NULL DEFAULT ''")
+        if 'purge_flag' not in cols:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN purge_flag INTEGER NOT NULL DEFAULT 0")
+        migrate_legacy_eir(conn)
+        migrate_legacy_sms_queue(conn)
         conn.commit()
         migrate_subscriber_secrets(conn, path)
         _chmod_private(path)
@@ -1638,19 +1693,29 @@ class Database:
                 try:
                     master = load_or_create_key(self.path)
                     conn.execute('BEGIN IMMEDIATE')
+                    runtime = {}
+                    cols = {r[1] for r in conn.execute('PRAGMA table_info(subscribers)')}
+                    if {'imeisv', 'mme_host', 'mme_realm', 'purge_flag'}.issubset(cols):
+                        for item in conn.execute(
+                                'SELECT imsi,imeisv,mme_host,mme_realm,purge_flag FROM subscribers'):
+                            runtime[item['imsi']] = (
+                                item['imeisv'] or '', item['mme_host'] or '',
+                                item['mme_realm'] or '', int(item['purge_flag'] or 0))
                     conn.execute('DELETE FROM subscribers')
                     for row in rows.values():
                         full = row if len(row) == 14 else (row[:10] + list(DEFAULT_EXT))
                         nx = ntn_extras.get(full[2], ('', 1, ''))
+                        rt = runtime.get(full[2], ('', '', '', 0))
                         conn.execute(
                             'INSERT INTO subscribers('
                             'imsi,name,auth,key_hex,op_type,op_hex,amf,sqn,qci,ip_alloc,'
-                            'allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd) '
-                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                            'allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd,'
+                            'imeisv,mme_host,mme_realm,purge_flag) '
+                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (full[2], full[0], full[1], wrap_hex_secret(master, full[3]), full[4],
                              wrap_hex_secret(master, full[5]), full[6], full[7], int(full[8]),
                              full[9], full[10], full[11], full[12], 0 if full[13] == '0' else 1,
-                             nx[0], int(nx[1]), nx[2]))
+                             nx[0], int(nx[1]), nx[2], rt[0], rt[1], rt[2], rt[3]))
                     conn.commit()
                 except Exception:
                     conn.rollback()

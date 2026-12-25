@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sqlite3.h>
 
 #define NTN_ASSERT(cond) \
     do { \
@@ -55,6 +56,12 @@ static void test_secretbox_and_sqlite_dbi(void)
     ogs_dbi_auth_info_t auth;
     ogs_ims_data_t ims;
     ogs_subscription_data_t sub_5g;
+    ogs_session_data_t sess;
+    ogs_s_nssai_t s_nssai;
+    ogs_dbi_eir_record_t eir;
+    sqlite3 *raw = NULL;
+    bool found_iot = false;
+    int i;
 
     memset(master, 0x11, sizeof(master));
     NTN_ASSERT(ogs_dbi_secretbox_encrypt(
@@ -88,6 +95,7 @@ static void test_secretbox_and_sqlite_dbi(void)
     sub.ambr_ul_kbps = 512;
     sub.ambr_dl_kbps = 1024;
     sub.slice_sst = 1;
+    ogs_cpystrn(sub.slice_sd, "010203", sizeof(sub.slice_sd));
     sub.enabled = true;
 
     NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub, true, NULL, 0) == OGS_OK);
@@ -96,6 +104,72 @@ static void test_secretbox_and_sqlite_dbi(void)
     NTN_ASSERT(ogs_dbi_sqlite_ims_data("901700000000001", &ims) == OGS_OK);
     NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
             "imsi-901700000000001", &sub_5g) == OGS_OK);
+    NTN_ASSERT(sub_5g.num_of_slice == 1);
+    NTN_ASSERT(sub_5g.slice[0].s_nssai.sst == 1);
+    NTN_ASSERT(sub_5g.slice[0].s_nssai.sd.v ==
+            ogs_s_nssai_sd_from_string("010203").v);
+
+    memset(&s_nssai, 0, sizeof(s_nssai));
+    s_nssai.sst = 1;
+    s_nssai.sd = ogs_s_nssai_sd_from_string("010203");
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", &s_nssai, "internet", &sess) == OGS_OK);
+    OGS_SESSION_DATA_FREE(&sess);
+
+    s_nssai.sd = ogs_s_nssai_sd_from_string("aabbcc");
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", &s_nssai, "internet", &sess) == OGS_ERROR);
+
+    s_nssai.sst = 2;
+    s_nssai.sd = ogs_s_nssai_sd_from_string("010203");
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", &s_nssai, "internet", &sess) == OGS_ERROR);
+
+    NTN_ASSERT(ogs_dbi_sqlite_update_imeisv(
+            "imsi-901700000000001", "1234567890123456") == OGS_OK);
+    NTN_ASSERT(ogs_dbi_sqlite_update_mme(
+            "imsi-901700000000001", "mme.local", "epc.local", false) == OGS_OK);
+    ogs_subscription_data_free(&sub_5g);
+    memset(&sub_5g, 0, sizeof(sub_5g));
+    NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
+            "imsi-901700000000001", &sub_5g) == OGS_OK);
+    NTN_ASSERT(sub_5g.mme_host && strcmp(sub_5g.mme_host, "mme.local") == 0);
+    NTN_ASSERT(sub_5g.mme_realm && strcmp(sub_5g.mme_realm, "epc.local") == 0);
+    NTN_ASSERT(sub_5g.purge_flag == false);
+
+    NTN_ASSERT(ogs_dbi_sqlite_update_mme(
+            "imsi-901700000000001", "mme.local", "epc.local", true) == OGS_OK);
+    ogs_subscription_data_free(&sub_5g);
+    memset(&sub_5g, 0, sizeof(sub_5g));
+    NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
+            "imsi-901700000000001", &sub_5g) == OGS_OK);
+    NTN_ASSERT(sub_5g.purge_flag == true);
+
+    /* NMS-style upsert must keep runtime IMEISV / MME location */
+    ogs_cpystrn(sub.name, "LEO-Phone-01b", sizeof(sub.name));
+    NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub, false, NULL, 0) == OGS_OK);
+    ogs_subscription_data_free(&sub_5g);
+    memset(&sub_5g, 0, sizeof(sub_5g));
+    NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
+            "imsi-901700000000001", &sub_5g) == OGS_OK);
+    NTN_ASSERT(sub_5g.mme_host && strcmp(sub_5g.mme_host, "mme.local") == 0);
+    NTN_ASSERT(sub_5g.purge_flag == true);
+    ogs_subscription_data_free(&sub_5g);
+
+    NTN_ASSERT(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    NTN_ASSERT(sqlite3_exec(raw,
+            "INSERT INTO eir(pei,supi,status) VALUES("
+            "'imeisv-1234567890123456','imsi-901700000000001','WHITELISTED');",
+            NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(raw);
+    memset(&eir, 0, sizeof(eir));
+    NTN_ASSERT(ogs_dbi_sqlite_eir_check_equipment(
+            "imsi-901700000000001", "imeisv-1234567890123456", &eir) == OGS_OK);
+    NTN_ASSERT(eir.status == OGS_DBI_EIR_STATUS_WHITELISTED);
+    ogs_dbi_eir_record_free(&eir);
 
     /* Policy check: TAC 301 + APN 'ims' allowed; TAC 999 rejected */
     NTN_ASSERT(ogs_dbi_sqlite_authorize_access(
@@ -104,6 +178,22 @@ static void test_secretbox_and_sqlite_dbi(void)
             "901700000000001", "ims", 999, NULL, 0, NULL, NULL) == false);
     NTN_ASSERT(ogs_dbi_sqlite_resolve_dest_imsi("8613900000001") ==
             901700000000001ULL);
+
+    /* Wildcard subscriber advertises the IoT APN used by NB-IoT templates */
+    ogs_cpystrn(sub.imsi, "901700000000002", sizeof(sub.imsi));
+    ogs_cpystrn(sub.allowed_apns, "*", sizeof(sub.allowed_apns));
+    ogs_cpystrn(sub.slice_sd, "", sizeof(sub.slice_sd));
+    NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub, true, NULL, 0) == OGS_OK);
+    memset(&sub_5g, 0, sizeof(sub_5g));
+    NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
+            "imsi-901700000000002", &sub_5g) == OGS_OK);
+    for (i = 0; i < sub_5g.slice[0].num_of_session; i++) {
+        if (sub_5g.slice[0].session[i].name &&
+                strcmp(sub_5g.slice[0].session[i].name, "iot") == 0)
+            found_iot = true;
+    }
+    NTN_ASSERT(found_iot);
+    ogs_subscription_data_free(&sub_5g);
 }
 
 static void test_cp_rohc_and_rate_ctrl(void)
