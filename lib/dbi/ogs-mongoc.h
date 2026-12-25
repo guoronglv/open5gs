@@ -24,12 +24,17 @@
 #ifndef OGS_MONGOC_H
 #define OGS_MONGOC_H
 
+#if defined(OGS_HAVE_MONGODB)
 #if defined(OGS_HAVE_MONGOC_MONGOC_H)
 #include <mongoc/mongoc.h>
 #elif defined(OGS_HAVE_MONGOC_H)
 #include <mongoc.h>
 #else
 #error "No supported mongoc header found"
+#endif
+#else
+typedef struct _bson_t { int dummy; } bson_t;
+typedef struct _bson_iter_t { int dummy; } bson_iter_t;
 #endif
 
 #ifdef __cplusplus

@@ -8,3 +8,14 @@ subprojects/usrsctp
 subprojects/.wraplock
 
 webui/.next
+
+# Local runtime / build artifacts
+build/
+build-aarch64/
+data/
+logs/
+run/
+dist/
+runtime_verify/
+__pycache__/
+*.pyc

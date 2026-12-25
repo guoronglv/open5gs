@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TIENCHU Open5GS-NTN · 星地融合核心网管理系统</title>
+<link rel="icon" href="/assets/tienchu_logo.ico" type="image/x-icon">
+<link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<section id="login" hidden>
+ <div class="hero">
+  <div class="brand"></div>
+  <div class="intro">
+   <div class="kicker"><i></i><span>TIENCHU CONVERGED CORE</span></div>
+   <h1><em>星地融合</em>核心网管理系统</h1>
+   <p class="slogan"><span>连接天地</span><b></b><span>智享未来</span></p>
+   <div class="ratPills">
+    <span>NTN 5GC</span><span>TN 5GC</span><span>LTE EPC</span><span>IoT EPC</span><span>IMS VoNR / VoLTE</span>
+   </div>
+  </div>
+ </div>
+ <div class="auth"><form id="signin">
+  <div class="brand"></div>
+  <div class="authHead">
+   <small>UNIFIED CORE NMS</small>
+   <h2>登录控制台</h2>
+   <p>统一运维星载与地面 5GC、LTE EPC、IoT EPC 与 IMS</p>
+  </div>
+  <div class="authCaps">
+   <div><b>5GC</b><span>AMF · SMF · UPF</span></div>
+   <div><b>EPC</b><span>MME · SGW · PGW</span></div>
+   <div><b>IoT</b><span>CIoT · SCEF · NTN</span></div>
+   <div><b>IMS</b><span>VoNR · VoLTE · SMS</span></div>
+  </div>
+  <label>账号<input name="user" required autocomplete="username" placeholder="请输入账号"></label>
+  <label>密码<input type="password" name="password" required autocomplete="current-password" placeholder="请输入密码"></label>
+  <div class="error"></div><button class="primary">进入网管</button>
+  <small class="authHint">首次登录需修改默认密码后才能进入控制台</small>
+ </form></div>
+</section>
+<div id="shell" hidden>
+ <aside><div class="brand"></div><nav></nav><div class="asideFoot">TIENCHU CORE <small>NTN / TN 5GC · LTE · IoT · IMS</small></div></aside>
+ <div class="workspace"><header><button data-action="menu" class="plain" id="menu" aria-label="导航"></button><span id="crumb"></span><div class="spacer"></div><span id="mode"></span><button class="plain" data-page="4" id="bell" aria-label="告警"></button><span class="avatar" id="avatar">A</span><b id="who">admin</b><button class="plain" data-action="password" id="passwd" title="修改密码">修改密码</button><button class="plain" data-action="logout" id="logout" title="退出登录"></button></header>
+ <main><div class="heading"><h1></h1><div class="spacer"></div><span id="stamp"></span><button data-action="refresh" id="refresh"></button></div>
+ <div id="notice" hidden></div><div id="toolbar"></div><div id="content"></div></main></div>
+</div>
+<dialog><form id="editor"></form></dialog><div id="toast" hidden></div>
+</body></html>

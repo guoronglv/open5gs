@@ -518,7 +518,7 @@ void smf_gsm_state_initial(ogs_fsm_t *s, smf_event_t *e)
                 send_gtp_error_msg(sess, gtp_xact, gtp2_cause);
                 return;
             }
-            switch (sess->gtp_rat_type) {
+            switch (ogs_gtp2_access_family(sess->gtp_rat_type)) {
             case OGS_GTP2_RAT_TYPE_EUTRAN:
                 if (send_ccr_init_req_gx_gy(sess, gtp_xact) == true)
                     OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_initial);

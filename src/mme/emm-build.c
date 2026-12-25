@@ -273,6 +273,8 @@ ogs_pkbuf_t *emm_build_attach_accept(
             unsecured_redirection_to_geran_not_allowed = 1;
     }
 
+    mme_ntn_populate_attach_accept(mme_ue, attach_accept);
+
     pkbuf = ogs_nas_eps_plain_encode(&message);
     ogs_pkbuf_free(esmbuf);
 
@@ -632,6 +634,8 @@ ogs_pkbuf_t *emm_build_tau_accept(mme_ue_t *mme_ue)
         }
         sess = mme_sess_next(sess);
     }
+
+    mme_ntn_populate_tau_accept(mme_ue, tau_accept);
 
     /* Location Area Identification & MS Identity */
     if (MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {

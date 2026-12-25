@@ -435,10 +435,12 @@ static void not_found_test(abts_case *tc, void *data)
  * was found by an MSISDN that is not in the file. */
 static void hidden_document_test(abts_case *tc, void *data)
 {
+#if !defined(OGS_HAVE_SQLITE)
     bson_t *hidden = BCON_NEW("imsi", BCON_UTF8("999700000000001"),
             "msisdn", "[", BCON_UTF8("2001"), "]");
     bson_t *other = BCON_NEW("imsi", BCON_UTF8("999700000000003"),
             "msisdn", "[", BCON_UTF8("2001"), "]");
+#endif
 
     if (load(tc, "subscriber:\n"
                 SUBSCRIBER("999700000000001") "    msisdn: [ 1001 ]\n",
@@ -448,14 +450,18 @@ static void hidden_document_test(abts_case *tc, void *data)
         ABTS_PTR_EQUAL(tc, NULL,
                 ogs_dbi_file_subscriber_find_by_imsi_or_msisdn("2001"));
 
+#if !defined(OGS_HAVE_SQLITE)
         ABTS_PTR_NOTNULL(tc,
                 ogs_dbi_file_subscriber_find_by_document(hidden));
         ABTS_PTR_EQUAL(tc, NULL,
                 ogs_dbi_file_subscriber_find_by_document(other));
+#endif
     }
 
+#if !defined(OGS_HAVE_SQLITE)
     bson_destroy(hidden);
     bson_destroy(other);
+#endif
     ogs_dbi_subscriber_file_final();
 }
 

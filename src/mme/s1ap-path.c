@@ -272,10 +272,36 @@ int s1ap_send_to_nas(enb_ue_t *enb_ue,
             ogs_pkbuf_free(nasbuf);
             return OGS_ERROR;
         }
+    } else if (procedureCode == S1AP_ProcedureCode_id_initialUEMessage &&
+               mme_ue_from_stmsi &&
+               security_header_type.integrity_protected &&
+               !security_header_type.ciphered &&
+               nasbuf->len >= 2 &&
+               (((const uint8_t *)nasbuf->data)[0] & 0x0F) ==
+                   OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM &&
+               ((const uint8_t *)nasbuf->data)[1] == 0x4D) {
+        /* Rel-13/19 Control Plane Service Request (0x4D) on InitialUEMessage */
+        rv = nas_eps_security_decode(
+                mme_ue_from_stmsi, security_header_type, nasbuf);
+        mac_failed = mme_ue_from_stmsi->mac_failed;
+        mme_ue_from_stmsi->mac_failed = 0;
+        if (rv == OGS_OK && !mac_failed) {
+            mme_ue = mme_ue_from_stmsi;
+            enb_ue_associate_mme_ue(enb_ue, mme_ue);
+            memcpy(&mme_ue->tai, &enb_ue->saved.tai, sizeof(ogs_eps_tai_t));
+            memcpy(&mme_ue->e_cgi, &enb_ue->saved.e_cgi, sizeof(ogs_e_cgi_t));
+        }
     }
 
     h = (ogs_nas_emm_header_t *)nasbuf->data;
     ogs_assert(h);
+
+    /* Intercept CIoT Control Plane Service Request (0x4D) & ESM Data Transport (0xEB) */
+    if (mme_ue && !mac_failed && security_header_type.integrity_protected &&
+        mme_ntn_handle_raw_nas_ciot(enb_ue, mme_ue, nasbuf)) {
+        ogs_pkbuf_free(nasbuf);
+        return OGS_OK;
+    }
 
     if (procedureCode == S1AP_ProcedureCode_id_initialUEMessage) {
         if (h->protocol_discriminator != OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM) {
@@ -550,6 +576,13 @@ int s1ap_send_paging(mme_ue_t *mme_ue, S1AP_CNDomain_t cn_domain)
     mme_enb_t *enb = NULL;
     int i;
     int rv;
+
+    if (mme_self()->ntn.ntn_enabled || mme_self()->ntn.smart_paging ||
+        (mme_ue && (ogs_gtp2_rat_is_nb(mme_ntn_select_gtp2_rat_type(mme_ue)) ||
+                    mme_ue->ciot.psm_grant.psm_granted ||
+                    mme_ue->ciot.psm_grant.edrx_granted))) {
+        return mme_ntn_send_paging(mme_ue, cn_domain);
+    }
 
     ogs_debug("S1-Paging");
 

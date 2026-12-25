@@ -224,6 +224,8 @@ static int mme_context_prepare(void)
     self.eir.missing_pei_action = OGS_EIR_ACTION_ALLOW;
     self.eir.timeout            = 3;
 
+    mme_ntn_cfg_set_defaults(&self.ntn);
+
     return OGS_OK;
 }
 
@@ -3128,6 +3130,13 @@ int mme_context_parse_config(void)
                         } else
                             ogs_warn("unknown key `%s`", emerg_key);
                     }
+                } else if (!strcmp(mme_key, "ntn") ||
+                           !strcmp(mme_key, "ciot")) {
+                    ogs_yaml_iter_t ntn_iter;
+                    ogs_yaml_iter_recurse(&mme_iter, &ntn_iter);
+                    rv = mme_ntn_parse_yaml_block(&ntn_iter, &self.ntn);
+                    if (rv != OGS_OK)
+                        return rv;
                 } else
                     ogs_warn("unknown key `%s`", mme_key);
             }
@@ -4460,6 +4469,7 @@ mme_ue_t *mme_ue_add(enb_ue_t *enb_ue)
     /* Initialization */
     mme_ue->nas_eps.mme.ksi = OGS_NAS_KSI_NO_KEY_IS_AVAILABLE;
     mme_ue->nas_eps.ue.ksi = OGS_NAS_KSI_NO_KEY_IS_AVAILABLE;
+    mme_ntn_ue_init(mme_ue);
 
     mme_ue_fsm_init(mme_ue);
 
@@ -4532,6 +4542,8 @@ void mme_ue_remove(mme_ue_t *mme_ue)
     ogs_timer_delete(mme_ue->gn.t_gn_holding);
 
     mme_ue->enb_ue_id = OGS_INVALID_POOL_ID;
+
+    mme_ntn_ue_cleanup(mme_ue);
 
     mme_sess_remove_all(mme_ue);
     mme_session_remove_all(mme_ue);
@@ -5281,6 +5293,13 @@ void enb_ue_associate_mme_ue(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
         mme_ue->last_enb_id = enb_obj->enb_id;
         mme_ue->last_enb_id_presence = true;
     }
+    if (enb_ue->access_rat)
+        mme_ue->ciot.access_rat = enb_ue->access_rat;
+    if (enb_ue->ntn_coarse_loc_req)
+        mme_ue->ciot.coarse_location_requested = true;
+    if (enb_ue->ntn_coverage_ext)
+        mme_ue->ciot.coverage_extended = true;
+    mme_ue->ue_location_timestamp = ogs_time_now();
 }
 
 void enb_ue_deassociate_mme_ue(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
@@ -5665,6 +5684,7 @@ void mme_bearer_remove(mme_bearer_t *bearer)
     sess = mme_sess_find_by_id(bearer->sess_id);
     ogs_assert(sess);
 
+    mme_s11u_remove(bearer);
     ogs_info("[EBI-TRACK] Bearer removing (EBI=%d ue_id=%d IMSI=%s ESM=%s "
             "AGE=%lldms bitmap_before=0x%04x)",
             bearer->ebi, mme_ue->id, mme_ue->imsi_bcd,

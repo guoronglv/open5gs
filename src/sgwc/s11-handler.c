@@ -362,8 +362,18 @@ void sgwc_s11_handle_create_session_request(
         /* Set Bearer EBI */
         bearer->ebi = req->bearer_contexts_to_be_created[i].eps_bearer_id.u8;
 
-        if (req->bearer_contexts_to_be_created[i].s1_u_enodeb_f_teid.presence) {
-
+        ogs_gtp2_tlv_bearer_context_t *bc = &req->bearer_contexts_to_be_created[i];
+        ogs_gtp2_tlv_f_teid_t *cp = ogs_s11u_mme_ie(bc, false);
+        bearer->s11u = ogs_s11u_requested(&req->indication_flags);
+        if (bearer->s11u != !!cp->presence ||
+            (bearer->s11u && (bc->s1_u_enodeb_f_teid.presence ||
+             !ogs_s11u_valid(cp, OGS_GTP2_F_TEID_S11_MME_GTP_U)))) {
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            goto cleanup;
+        }
+        if (bearer->s11u || bc->s1_u_enodeb_f_teid.presence) {
+            ogs_gtp2_tlv_f_teid_t *access = bearer->s11u ?
+                cp : &bc->s1_u_enodeb_f_teid;
             sgwc_tunnel_t *dl_tunnel = NULL;
             ogs_pfcp_far_t *far = NULL;
             ogs_gtp2_f_teid_t *enb_s1u_teid = NULL;
@@ -371,14 +381,16 @@ void sgwc_s11_handle_create_session_request(
             dl_tunnel = sgwc_dl_tunnel_in_bearer(bearer);
             ogs_assert(dl_tunnel);
 
-            /* Data Plane(DL) : eNB-S1U */
-            if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[i].
-                        s1_u_enodeb_f_teid) != OGS_OK) {
+            if (ogs_gtp2_f_teid_check(access) != OGS_OK) {
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
-            enb_s1u_teid = req->bearer_contexts_to_be_created[i].
-                            s1_u_enodeb_f_teid.data;
+            if (bearer->s11u) {
+                sgwc_ul_tunnel_in_bearer(bearer)->pdr->src_if_type =
+                    OGS_PFCP_3GPP_INTERFACE_TYPE_S11_U;
+                dl_tunnel->far->dst_if_type = OGS_PFCP_3GPP_INTERFACE_TYPE_S11_U;
+            }
+            enb_s1u_teid = access->data;
             dl_tunnel->remote_teid = be32toh(enb_s1u_teid->teid);
 
             rv = ogs_gtp2_f_teid_to_ip(enb_s1u_teid, &dl_tunnel->remote_ip);
@@ -555,14 +567,14 @@ void sgwc_s11_handle_modify_bearer_request(
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
             goto cleanup;
         }
-        if (req->bearer_contexts_to_be_modified[i].s1_u_enodeb_f_teid.
-            presence == 0) {
-            ogs_error("No S1-U eNodeB F-TEID in Bearer Context[%d]", i);
-            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
-            goto cleanup;
-        }
-        if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_modified[i].
-                    s1_u_enodeb_f_teid) != OGS_OK) {
+        ogs_gtp2_tlv_bearer_context_t *bc = &req->bearer_contexts_to_be_modified[i];
+        bool cp = ogs_s11u_requested(&req->indication_flags);
+        ogs_gtp2_tlv_f_teid_t *access = cp ?
+            ogs_s11u_mme_ie(bc, true) : &bc->s1_u_enodeb_f_teid;
+        if (cp != !!ogs_s11u_mme_ie(bc, true)->presence ||
+            (cp && bc->s1_u_enodeb_f_teid.presence) ||
+            !ogs_s11u_valid(access, cp ? OGS_GTP2_F_TEID_S11_MME_GTP_U :
+                OGS_GTP2_F_TEID_S1_U_ENODEB_GTP_U)) {
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
             goto cleanup;
         }
@@ -633,9 +645,14 @@ void sgwc_s11_handle_modify_bearer_request(
         dl_tunnel = sgwc_dl_tunnel_in_bearer(bearer);
         ogs_assert(dl_tunnel);
 
-        /* Data Plane(DL) : eNB-S1U */
-        enb_s1u_teid =
-            req->bearer_contexts_to_be_modified[i].s1_u_enodeb_f_teid.data;
+        bool cp = ogs_s11u_requested(&req->indication_flags);
+        ogs_gtp2_tlv_bearer_context_t *bc = &req->bearer_contexts_to_be_modified[i];
+        ogs_gtp2_tlv_f_teid_t *access = cp ?
+            ogs_s11u_mme_ie(bc, true) : &bc->s1_u_enodeb_f_teid;
+        bearer->s11u = cp;
+        dl_tunnel->far->dst_if_type = cp ?
+            OGS_PFCP_3GPP_INTERFACE_TYPE_S11_U : OGS_PFCP_3GPP_INTERFACE_TYPE_S1_U;
+        enb_s1u_teid = access->data;
         dl_tunnel->remote_teid = be32toh(enb_s1u_teid->teid);
 
         rv = ogs_gtp2_f_teid_to_ip(enb_s1u_teid, &remote_ip);

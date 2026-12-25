@@ -1025,6 +1025,8 @@ ogs_pkbuf_t *s1ap_build_initial_context_setup_request(
             NRUESecurityCapabilities->nRintegrityProtectionAlgorithms.size);
     }
 
+    mme_ntn_attach_coarse_location_ie(mme_ue, InitialContextSetupRequest);
+
     return ogs_s1ap_encode(&pdu);
 }
 

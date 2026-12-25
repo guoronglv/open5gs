@@ -203,6 +203,13 @@ int nas_eps_send_attach_accept(mme_ue_t *mme_ue)
      */
     OGS_ASN_CLEAR_DATA(&mme_ue->ueRadioCapability);
 
+    if (mme_ue->ciot.cp_ciot_preferred) {
+        rv = nas_eps_send_to_downlink_nas_transport(enb_ue, emmbuf);
+        if (rv == OGS_OK && MME_NEXT_GUTI_IS_AVAILABLE(mme_ue))
+            mme_ue_publish_next_guti(mme_ue);
+        return rv;
+    }
+
     s1apbuf = s1ap_build_initial_context_setup_request(mme_ue, emmbuf);
     if (!s1apbuf) {
         ogs_error("s1ap_build_initial_context_setup_request() failed");
@@ -665,6 +672,9 @@ int nas_eps_send_activate_default_bearer_context_request(
         ogs_error("esm_build_activate_default_bearer_context_request() failed");
         return OGS_ERROR;
     }
+
+    if (bearer->sgw_s11u_teid)
+        return nas_eps_send_to_downlink_nas_transport(enb_ue, esmbuf);
 
     s1apbuf = s1ap_build_e_rab_setup_request(bearer, esmbuf);
     if (!s1apbuf) {

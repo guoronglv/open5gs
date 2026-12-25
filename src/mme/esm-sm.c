@@ -125,7 +125,7 @@ void esm_state_inactive(ogs_fsm_t *s, mme_event_t *e)
             ogs_debug("PDN disconnect request");
             ogs_debug("    IMSI[%s] PTI[%d] EBI[%d]",
                     mme_ue->imsi_bcd, sess->pti, bearer->ebi);
-            if (MME_HAVE_SGW_S1U_PATH(sess)) {
+            if (MME_HAVE_SGW_S1U_PATH(sess) || bearer->sgw_s11u_teid) {
                 sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
                 ogs_assert(sgw_ue);
 
@@ -139,6 +139,7 @@ void esm_state_inactive(ogs_fsm_t *s, mme_event_t *e)
                 ogs_assert(r != OGS_ERROR);
             }
 
+            mme_s11u_remove(bearer);
             CLEAR_SGW_S1U_PATH(sess);
 
             OGS_FSM_TRAN(s, esm_state_pdn_will_disconnect);
@@ -337,7 +338,7 @@ void esm_state_active(ogs_fsm_t *s, mme_event_t *e)
             ogs_debug("    IMSI[%s] PTI[%d] EBI[%d]",
                     mme_ue->imsi_bcd, sess->pti, bearer->ebi);
 
-            if (MME_HAVE_SGW_S1U_PATH(sess)) {
+            if (MME_HAVE_SGW_S1U_PATH(sess) || bearer->sgw_s11u_teid) {
                 sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
                 ogs_assert(sgw_ue);
 
@@ -351,6 +352,7 @@ void esm_state_active(ogs_fsm_t *s, mme_event_t *e)
                 ogs_assert(r != OGS_ERROR);
             }
 
+            mme_s11u_remove(bearer);
             CLEAR_SGW_S1U_PATH(sess);
 
             OGS_FSM_TRAN(s, esm_state_pdn_will_disconnect);

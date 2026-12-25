@@ -432,8 +432,12 @@ void sgwc_sxa_handle_session_establishment_response(
         create_session_request->pgw_s5_s8_address_for_control_plane_or_pmip.
             presence = 0;
 
-        /* Bearer Contexts */
+        /* S11 endpoints and the tunnel flag are local to the MME-SGW hop. */
+        if (ogs_s11u_requested(&create_session_request->indication_flags))
+            indication->s11_u_tunnel_flag = 0;
         for (i = 0; i < num_of_sgw_s5u; i++) {
+            ogs_s11u_mme_ie(&create_session_request->
+                bearer_contexts_to_be_created[i], false)->presence = 0;
             create_session_request->bearer_contexts_to_be_created[i].
                 s5_s8_u_sgw_f_teid.presence = 1;
             create_session_request->bearer_contexts_to_be_created[i].
@@ -1185,12 +1189,17 @@ void sgwc_sxa_handle_session_modification_response(
                     ul_tunnel->local_addr, ul_tunnel->local_addr6,
                     &sgw_s1u_teid[i], &sgw_s1u_len[i]);
                 ogs_assert(rv == OGS_OK);
-                gtp_rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.
-                    presence = 1;
-                gtp_rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.
-                    data = &sgw_s1u_teid[i];
-                gtp_rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.
-                    len = sgw_s1u_len[i];
+                ogs_gtp2_tlv_bearer_context_t *bc =
+                    &gtp_rsp->bearer_contexts_created[i];
+                ogs_gtp2_tlv_f_teid_t *access = &bc->s1_u_enodeb_f_teid;
+                if (bearer->s11u) {
+                    sgw_s1u_teid[i].interface_type = OGS_GTP2_F_TEID_S11_SGW_GTP_U;
+                    access->presence = 0;
+                    access = ogs_s11u_sgw_ie(bc, false);
+                }
+                access->presence = 1;
+                access->data = &sgw_s1u_teid[i];
+                access->len = sgw_s1u_len[i];
 
                 i++;
             }
@@ -1257,6 +1266,7 @@ void sgwc_sxa_handle_session_modification_response(
                     ogs_expect(rv == OGS_OK);
 
                 } else {
+                    ogs_gtp2_f_teid_t cp_fteid[OGS_BEARER_PER_UE] = {0};
                     gtp_rsp = &send_message.modify_bearer_response;
                     ogs_assert(gtp_rsp);
 
@@ -1289,26 +1299,32 @@ void sgwc_sxa_handle_session_modification_response(
                         if (gtp_req->bearer_contexts_to_be_modified[i].
                             eps_bearer_id.presence == 0)
                             break;
-                        if (gtp_req->bearer_contexts_to_be_modified[i].
-                            s1_u_enodeb_f_teid.presence == 0)
-                            break;
-
-                        gtp_rsp->bearer_contexts_modified[i].presence = 1;
-                        gtp_rsp->bearer_contexts_modified[i].eps_bearer_id.
-                            presence = 1;
-                        gtp_rsp->bearer_contexts_modified[i].eps_bearer_id.u8 =
-                            gtp_req->bearer_contexts_to_be_modified[i].
-                                eps_bearer_id.u8;
-                        gtp_rsp->bearer_contexts_modified[i].
-                                s1_u_enodeb_f_teid.presence = 1;
-                        gtp_rsp->bearer_contexts_modified[i].
-                            s1_u_enodeb_f_teid.data =
-                                gtp_req->bearer_contexts_to_be_modified[i].
-                                    s1_u_enodeb_f_teid.data;
-                        gtp_rsp->bearer_contexts_modified[i].
-                            s1_u_enodeb_f_teid.len =
-                                gtp_req->bearer_contexts_to_be_modified[i].
-                                    s1_u_enodeb_f_teid.len;
+                        ogs_gtp2_tlv_bearer_context_t *in =
+                            &gtp_req->bearer_contexts_to_be_modified[i];
+                        ogs_gtp2_tlv_bearer_context_t *out =
+                            &gtp_rsp->bearer_contexts_modified[i];
+                        out->presence = 1;
+                        out->eps_bearer_id = in->eps_bearer_id;
+                        if (ogs_s11u_requested(&gtp_req->indication_flags)) {
+                            int len;
+                            sgwc_bearer_t *b = sgwc_bearer_find_by_ue_ebi(
+                                    sgwc_ue, in->eps_bearer_id.u8);
+                            sgwc_tunnel_t *ul = b ? sgwc_ul_tunnel_in_bearer(b) : NULL;
+                            ogs_gtp2_tlv_f_teid_t *ie = ogs_s11u_sgw_ie(out, true);
+                            if (!ul || !ul->local_teid ||
+                                ogs_gtp2_sockaddr_to_f_teid(ul->local_addr,
+                                    ul->local_addr6, &cp_fteid[i], &len) != OGS_OK) {
+                                ogs_error("Missing S11-U modification endpoint");
+                                return;
+                            }
+                            cp_fteid[i].teid = htobe32(ul->local_teid);
+                            cp_fteid[i].interface_type = OGS_GTP2_F_TEID_S11_SGW_GTP_U;
+                            ie->presence = 1;
+                            ie->len = len;
+                            ie->data = &cp_fteid[i];
+                        } else {
+                            out->s1_u_enodeb_f_teid = in->s1_u_enodeb_f_teid;
+                        }
 
                         gtp_rsp->bearer_contexts_modified[i].cause.presence = 1;
                         gtp_rsp->bearer_contexts_modified[i].cause.len =

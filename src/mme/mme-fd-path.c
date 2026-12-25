@@ -1481,7 +1481,8 @@ void mme_s6a_send_ulr(enb_ue_t *enb_ue, mme_ue_t *mme_ue, uint32_t extra_ulr_fla
     /* Set the RAT-Type */
     ret = fd_msg_avp_new(ogs_diam_rat_type, 0, &avp);
     ogs_assert(ret == 0);
-    val.u32 = OGS_DIAM_RAT_TYPE_EUTRAN;
+    val.u32 = ogs_gtp2_eutran_diameter_rat(
+            mme_ntn_select_gtp2_rat_type(mme_ue));
     ret = fd_msg_avp_setvalue(avp, &val);
     ogs_assert(ret == 0);
     ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);

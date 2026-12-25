@@ -31,6 +31,8 @@ libgtp_sources = files('''
     v2/conv.h
     v2/message.h
     v2/path.h
+    v2/s11-u.h
+    v2/rat.h
     v2/types.h
 
     context.c

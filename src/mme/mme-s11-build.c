@@ -103,7 +103,7 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
     req->serving_network.len = sizeof(uli.tai.nas_plmn_id);
 
     req->rat_type.presence = 1;
-    req->rat_type.u8 = OGS_GTP2_RAT_TYPE_EUTRAN;
+    req->rat_type.u8 = mme_ntn_select_gtp2_rat_type(mme_ue);
 
     memset(&mme_s11_teid, 0, sizeof(ogs_gtp2_f_teid_t));
     mme_s11_teid.interface_type = OGS_GTP2_F_TEID_S11_MME_GTP_C;
@@ -240,6 +240,8 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
 
     indication.change_reporting_support_indication = 1;
     indication.enb_change_reporting_support_indication = 1;
+    if (req->rat_type.u8 >= OGS_GTP2_RAT_TYPE_WB_EUTRAN_LEO)
+        indication.satellite_rat_type_reporting_to_pgw_indication = 1;
 
     if (req->pdn_type.u8 == OGS_PDU_SESSION_TYPE_IPV4V6)
         indication.dual_address_bearer_flag = 1;
@@ -311,7 +313,14 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
         req->bearer_contexts_to_be_created[i].eps_bearer_id.presence = 1;
         req->bearer_contexts_to_be_created[i].eps_bearer_id.u8 = bearer->ebi;
 
-        if (create_action == OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST) {
+        if (mme_ue->ciot.cp_ciot_preferred && mme_self()->ntn.s11u_addr[0] &&
+                create_action != OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST) {
+            indication.s11_u_tunnel_flag = 1;
+            if (!mme_s11u_offer(bearer, ogs_s11u_mme_ie(
+                    &req->bearer_contexts_to_be_created[i], false),
+                    &enb_s1u_teid[i]))
+                return NULL;
+        } else if (create_action == OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST) {
 
             /* Data Plane(DL) : ENB-S1U */
             memset(&enb_s1u_teid[i], 0, sizeof(ogs_gtp2_f_teid_t));
@@ -434,6 +443,14 @@ ogs_pkbuf_t *mme_s11_build_modify_bearer_request(
         req->bearer_contexts_to_be_modified[i].eps_bearer_id.presence = 1;
         req->bearer_contexts_to_be_modified[i].eps_bearer_id.u8 = bearer->ebi;
 
+        if (bearer->s11u_modifying && !bearer->enb_s1u_teid) {
+            if (!mme_s11u_offer(bearer, ogs_s11u_mme_ie(
+                    &req->bearer_contexts_to_be_modified[i], true),
+                    &enb_s1u_teid[i]))
+                return NULL;
+            i++;
+            continue;
+        }
         /* Data Plane(DL) : ENB-S1U */
         memset(&enb_s1u_teid[i], 0, sizeof(ogs_gtp2_f_teid_t));
         enb_s1u_teid[i].interface_type = OGS_GTP2_F_TEID_S1_U_ENODEB_GTP_U;
@@ -456,6 +473,12 @@ ogs_pkbuf_t *mme_s11_build_modify_bearer_request(
         mme_sess_t *sess = mme_sess_find_by_id(bearer->sess_id);
         ogs_assert(sess);
 
+        if (bearer->s11u_modifying && !bearer->enb_s1u_teid) {
+            indication.s11_u_tunnel_flag = 1;
+            req->indication_flags.presence = 1;
+            req->indication_flags.data = &indication;
+            req->indication_flags.len = sizeof(indication);
+        }
         if (sess->ue_request_type.value == OGS_NAS_EPS_REQUEST_TYPE_HANDOVER) {
             indication.handover_indication = 1;
             req->indication_flags.presence = 1;

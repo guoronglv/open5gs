@@ -32,6 +32,9 @@ int ogs_dbi_msisdn_data(
     ogs_assert(msisdn_data);
     ogs_assert(imsi_or_msisdn_bcd);
 
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_msisdn_data(imsi_or_msisdn_bcd, msisdn_data);
+
     memset(msisdn_data, 0, sizeof(*msisdn_data));
 
     document = ogs_dbi_subscriber_find_by_imsi_or_msisdn(imsi_or_msisdn_bcd);
@@ -105,6 +108,9 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
 
     ogs_assert(ims_data);
     ogs_assert(supi);
+
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_ims_data(supi, ims_data);
 
     memset(ims_data, 0, sizeof(*ims_data));
 

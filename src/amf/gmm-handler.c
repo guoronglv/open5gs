@@ -22,6 +22,7 @@
 #include "ngap-path.h"
 #include "nas-path.h"
 #include "sbi-path.h"
+#include "ogs-ciot.h"
 
 #include "gmm-handler.h"
 
@@ -856,6 +857,12 @@ ogs_nas_5gmm_cause_t gmm_handle_service_request(amf_ue_t *amf_ue,
         ogs_amf_id_hexdump(&amf_ue->current.guti.amf_id),
         amf_ue->current.guti.m_tmsi);
 
+    if (amf_ue->supi && strncmp(amf_ue->supi, "imsi-", 5) == 0) {
+        uint64_t imsi_u64 = (uint64_t)strtoull(amf_ue->supi + 5, NULL, 10);
+        if (imsi_u64 != 0)
+            ogs_sms_nas_try_deliver_pending(imsi_u64);
+    }
+
     return OGS_5GMM_CAUSE_REQUEST_ACCEPTED;
 }
 
@@ -1327,6 +1334,24 @@ int gmm_handle_ul_nas_transport(ran_ue_t *ran_ue, amf_ue_t *amf_ue,
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return OGS_ERROR;
+    }
+
+    /*
+     * 3GPP TS 24.501 §8.2.10: SMS over 5G NAS (Payload Container Type = 2)
+     * carries no PDU Session ID. Route directly through unified NTN SMSC
+     * (supporting cross-gen 5G NR-NTN <-> 4G NB-IoT <-> Kamailio IMS SIP MESSAGE).
+     */
+    if (payload_container_type->value == OGS_NAS_PAYLOAD_CONTAINER_SMS) {
+        uint64_t imsi_u64 = 0;
+        if (amf_ue->supi && strncmp(amf_ue->supi, "imsi-", 5) == 0)
+            imsi_u64 = (uint64_t)strtoull(amf_ue->supi + 5, NULL, 10);
+        if (imsi_u64 != 0) {
+            ogs_sms_nas_handle_uplink_cp(
+                    imsi_u64,
+                    (const uint8_t *)payload_container->buffer,
+                    payload_container->length);
+        }
+        return OGS_OK;
     }
 
     if ((ul_nas_transport->presencemask &
@@ -2067,3 +2092,101 @@ static uint8_t gmm_cause_from_access_control(ogs_plmn_id_t *plmn_id)
 
     return OGS_5GMM_CAUSE_PLMN_NOT_ALLOWED;
 }
+
+#ifndef gmm_handle_registration_request
+static bool amf_sms_send_cp_cb(
+        uint64_t to_imsi, const uint8_t *cp_pdu, size_t cp_len, void *user_data)
+{
+    char supi[32];
+    amf_ue_t *amf_ue;
+    ran_ue_t *ran_ue;
+    ogs_nas_5gs_message_t message;
+    ogs_pkbuf_t *nasbuf;
+
+    (void)user_data;
+    if (!cp_pdu || cp_len == 0 || cp_len > UINT16_MAX)
+        return false;
+
+    ogs_snprintf(supi, sizeof(supi), "imsi-%015llu",
+            (unsigned long long)to_imsi);
+    amf_ue = amf_ue_find_by_supi(supi);
+    if (!amf_ue || !SECURITY_CONTEXT_IS_VALID(amf_ue))
+        return false;
+
+    ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+    if (!ran_ue) {
+        (void)ngap_send_paging(amf_ue);
+        return false; /* Keep queued in sms_nas until 5G Service Request */
+    }
+
+    memset(&message, 0, sizeof(message));
+    message.gmm.h.extended_protocol_discriminator =
+        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
+    message.gmm.h.message_type = OGS_NAS_5GS_DL_NAS_TRANSPORT;
+    message.gmm.dl_nas_transport.payload_container_type.value =
+        OGS_NAS_PAYLOAD_CONTAINER_SMS;
+    message.gmm.dl_nas_transport.payload_container.length = (uint16_t)cp_len;
+    message.gmm.dl_nas_transport.payload_container.buffer = (void *)cp_pdu;
+
+    nasbuf = ogs_nas_5gs_plain_encode(&message);
+    if (!nasbuf)
+        return false;
+
+    return nas_5gs_send_to_downlink_nas_transport(
+            ran_ue, amf_ue, nasbuf) == OGS_OK;
+}
+
+void amf_ntn_sms_open(void)
+{
+    ogs_sms_nas_cfg_t cfg;
+    const amf_context_t *ctx = amf_self();
+
+    /* NR-NTN: lengthen the NAS timers by the service-link RTT margin. */
+    if (ctx->ntn.enabled && ctx->ntn.rtt_margin_s > 0) {
+        ogs_time_t margin = ogs_time_from_sec(ctx->ntn.rtt_margin_s);
+        amf_timer_cfg(AMF_TIMER_T3513)->duration += margin;
+        amf_timer_cfg(AMF_TIMER_T3522)->duration += margin;
+        amf_timer_cfg(AMF_TIMER_T3550)->duration += margin;
+        amf_timer_cfg(AMF_TIMER_T3555)->duration += margin;
+        amf_timer_cfg(AMF_TIMER_T3560)->duration += margin;
+        amf_timer_cfg(AMF_TIMER_T3570)->duration += margin;
+        ogs_info("AMF NR-NTN [orbit=%s alt=%ukm]: NAS timers +%us RTT margin",
+                ctx->ntn.orbit, ctx->ntn.altitude_km, ctx->ntn.rtt_margin_s);
+    }
+
+    ogs_ciot_init();
+    if (!ctx->ntn.sms_enable)
+        return;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.enable = true;
+    ogs_cpystrn(cfg.ims_domain, ctx->ntn.ims_domain, sizeof(cfg.ims_domain));
+    ogs_cpystrn(cfg.sip_bind_addr, ctx->ntn.sip_bind_addr,
+            sizeof(cfg.sip_bind_addr));
+    cfg.sip_bind_port = ctx->ntn.sip_bind_port;       /* 5G AMF NAS SMS bridge */
+    cfg.sip_alt_nas_port = ctx->ntn.sip_alt_nas_port; /* 4G MME NAS SMS bridge */
+    ogs_cpystrn(cfg.sip_ims_peer_addr, ctx->ntn.sip_ims_peer_addr,
+            sizeof(cfg.sip_ims_peer_addr));
+    cfg.sip_ims_peer_port = ctx->ntn.sip_ims_peer_port; /* Kamailio IMS */
+
+    if (ogs_config()->db_uri &&
+        ogs_dbi_sqlite_uri_is_sqlite(ogs_config()->db_uri) &&
+        !ogs_dbi_sqlite_is_enabled()) {
+        if (ogs_dbi_sqlite_init(ogs_config()->db_uri) != OGS_OK)
+            ogs_warn("AMF cannot open SQLite DBI for SMS routing");
+    }
+    ogs_sms_nas_init(&cfg, amf_sms_send_cp_cb, NULL, true);
+}
+
+void amf_ntn_sms_close(void)
+{
+    ogs_sms_nas_final();
+    ogs_dbi_sqlite_final();
+    ogs_ciot_final();
+}
+
+void amf_ntn_sms_poll(void)
+{
+    ogs_sms_nas_poll_sip();
+}
+#endif /* !gmm_handle_registration_request */

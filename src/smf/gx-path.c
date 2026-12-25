@@ -443,7 +443,7 @@ void smf_gx_send_ccr(smf_sess_t *sess, ogs_pool_id_t xact_id,
         ret = fd_msg_avp_new(ogs_diam_gx_ip_can_type, 0, &avp);
         ogs_assert(ret == 0);
 
-        switch (sess->gtp_rat_type) {
+        switch (ogs_gtp2_access_family(sess->gtp_rat_type)) {
         case OGS_GTP2_RAT_TYPE_UTRAN:
         case OGS_GTP2_RAT_TYPE_GERAN:
         case OGS_GTP2_RAT_TYPE_HSPA_EVOLUTION:
@@ -468,7 +468,7 @@ void smf_gx_send_ccr(smf_sess_t *sess, ogs_pool_id_t xact_id,
         ret = fd_msg_avp_new(ogs_diam_rat_type, 0, &avp);
         ogs_assert(ret == 0);
 
-        switch (sess->gtp_rat_type) {
+        switch (ogs_gtp2_access_family(sess->gtp_rat_type)) {
         case OGS_GTP2_RAT_TYPE_UTRAN:
             val.i32 = OGS_DIAM_RAT_TYPE_UTRAN;
             break;
@@ -479,7 +479,7 @@ void smf_gx_send_ccr(smf_sess_t *sess, ogs_pool_id_t xact_id,
             val.i32 = OGS_DIAM_RAT_TYPE_HSPA_EVOLUTION;
             break;
         case OGS_GTP2_RAT_TYPE_EUTRAN:
-            val.i32 = OGS_DIAM_RAT_TYPE_EUTRAN;
+            val.i32 = ogs_gtp2_eutran_diameter_rat(sess->gtp_rat_type);
             break;
         case OGS_GTP2_RAT_TYPE_WLAN:
             val.i32 = OGS_DIAM_RAT_TYPE_WLAN;

@@ -204,7 +204,7 @@ uint8_t smf_s5c_handle_create_session_request(
         ogs_error("No Gx Diameter Peer");
         cause_value = OGS_GTP2_CAUSE_REMOTE_PEER_NOT_RESPONDING;
     }
-    switch (sess->gtp_rat_type) {
+    switch (ogs_gtp2_access_family(sess->gtp_rat_type)) {
     case OGS_GTP2_RAT_TYPE_EUTRAN:
         if (req->bearer_contexts_to_be_created[0].
                 s5_s8_u_sgw_f_teid.presence == 0) {
@@ -266,7 +266,7 @@ uint8_t smf_s5c_handle_create_session_request(
             sess->gtp.selection_mode = 2;
     }
 
-    if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_EUTRAN) {
+    if (ogs_gtp2_access_family(sess->gtp_rat_type) == OGS_GTP2_RAT_TYPE_EUTRAN) {
         /* User Location Inforation is mandatory only for E-UTRAN */
         if (req->user_location_information.presence == 0) {
             ogs_error("No User Location Information(ULI)");
@@ -289,7 +289,7 @@ uint8_t smf_s5c_handle_create_session_request(
             /* Need to check handover is possible */
             int eutran_session_count = 0;
             ogs_list_reverse_for_each(&smf_ue->sess_list, eutran_sess) {
-                if (eutran_sess->gtp_rat_type != OGS_GTP2_RAT_TYPE_EUTRAN)
+                if (ogs_gtp2_access_family(eutran_sess->gtp_rat_type) != OGS_GTP2_RAT_TYPE_EUTRAN)
                     continue;
                 if (strcmp(eutran_sess->session.name, sess->session.name) == 0)
                     continue;
@@ -437,7 +437,7 @@ uint8_t smf_s5c_handle_create_session_request(
         /* Set Bearer EBI */
         bearer->ebi = req->bearer_contexts_to_be_created[i].eps_bearer_id.u8;
 
-        switch (sess->gtp_rat_type) {
+        switch (ogs_gtp2_access_family(sess->gtp_rat_type)) {
         case OGS_GTP2_RAT_TYPE_EUTRAN:
             sgw_s5u_teid = req->bearer_contexts_to_be_created[i].
                 s5_s8_u_sgw_f_teid.data;

@@ -148,7 +148,8 @@ static bool enb_has_served_tai(ogs_eps_tai_t *tai_list, int num_of_tai)
 }
 
 static int parse_supported_tas(
-        const S1AP_SupportedTAs_t *SupportedTAs, ogs_eps_tai_t *tai_list)
+        const S1AP_SupportedTAs_t *SupportedTAs, ogs_eps_tai_t *tai_list,
+        uint8_t *rats)
 {
     int i, j, num_of_tai = 0;
 
@@ -161,7 +162,26 @@ static int parse_supported_tas(
 
         SupportedTAs_Item = OGS_ASN_LIST_GET(SupportedTAs, i);
         ogs_assert(SupportedTAs_Item);
+        uint8_t rat = OGS_GTP2_RAT_TYPE_EUTRAN;
+        int k;
         tAC = &SupportedTAs_Item->tAC;
+        if (SupportedTAs_Item->iE_Extensions) {
+            for (k = 0; k < OGS_ASN_LIST_COUNT(SupportedTAs_Item->iE_Extensions); k++) {
+                S1AP_SupportedTAs_Item_ExtIEs_t *ext =
+                    OGS_ASN_LIST_GET(SupportedTAs_Item->iE_Extensions, k);
+                if (!ext || ext->id != S1AP_ProtocolIE_ID_id_RAT_Type)
+                    continue;
+                if (ext->extensionValue.present !=
+                    S1AP_SupportedTAs_Item_ExtIEs__extensionValue_PR_RAT_Type ||
+                    !ext->extensionValue.choice.RAT_Type ||
+                    *ext->extensionValue.choice.RAT_Type < 0 ||
+                    *ext->extensionValue.choice.RAT_Type > 8 ||
+                    rat != OGS_GTP2_RAT_TYPE_EUTRAN)
+                    return OGS_ERROR;
+                rat = ogs_gtp2_rat_from_s1ap(
+                        1 + *ext->extensionValue.choice.RAT_Type);
+            }
+        }
         ogs_assert(tAC);
 
         if (!SupportedTAs_Item->broadcastPLMNs) {
@@ -197,6 +217,7 @@ static int parse_supported_tas(
                 return OGS_ERROR;
             }
 
+            rats[num_of_tai] = rat;
             tai = &tai_list[num_of_tai++];
             memcpy(&tai->tac, tAC->buf, sizeof(tai->tac));
             tai->tac = be16toh(tai->tac);
@@ -214,6 +235,7 @@ void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
     int i, r;
+    uint8_t rats[OGS_MAX_NUM_OF_SUPPORTED_TA];
     ogs_eps_tai_t tai_list[OGS_MAX_NUM_OF_SUPPORTED_TA];
     int num_of_tai = 0;
 
@@ -297,7 +319,7 @@ void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
     if (PagingDRX)
         ogs_debug("    PagingDRX[%ld]", *PagingDRX);
 
-    num_of_tai = parse_supported_tas(SupportedTAs, tai_list);
+    num_of_tai = parse_supported_tas(SupportedTAs, tai_list, rats);
     if (num_of_tai < 0)
         goto respond;
 
@@ -327,6 +349,7 @@ respond:
                 ogs_plmn_id_mcc(&enb->plmn_id), ogs_plmn_id_mnc(&enb->plmn_id));
 
         memcpy(enb->supported_ta_list, tai_list, num_of_tai * sizeof(*tai_list));
+        memcpy(enb->supported_rat, rats, num_of_tai);
         enb->num_of_supported_ta_list = num_of_tai;
 
         /* Capture the optional eNBname IE (PrintableString) into the eNB
@@ -397,10 +420,11 @@ void s1ap_handle_enb_configuration_update(
 
     /* Parse Supported TA */
     if (SupportedTAs) {
+        uint8_t rats[OGS_MAX_NUM_OF_SUPPORTED_TA];
         ogs_eps_tai_t tai_list[OGS_MAX_NUM_OF_SUPPORTED_TA];
         int num_of_tai;
 
-        num_of_tai = parse_supported_tas(SupportedTAs, tai_list);
+        num_of_tai = parse_supported_tas(SupportedTAs, tai_list, rats);
         if (num_of_tai < 0)
             goto reject;
 
@@ -433,6 +457,7 @@ void s1ap_handle_enb_configuration_update(
         /* A rejected update must preserve the previous Supported TAs. */
         memcpy(enb->supported_ta_list, tai_list,
                 num_of_tai * sizeof(*tai_list));
+        memcpy(enb->supported_rat, rats, num_of_tai);
         enb->num_of_supported_ta_list = num_of_tai;
     }
 
@@ -472,6 +497,9 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
     enb_ue_t *enb_ue = NULL;
     mme_ue_t *mme_ue_from_stmsi = NULL;
     bool enb_ue_new = false;
+    bool ntn_satellite = false;
+    bool ntn_coarse_loc = false;
+    bool ntn_cov_ext = false;
 
     ogs_assert(enb);
     ogs_assert(enb->sctp.sock);
@@ -501,6 +529,15 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
             break;
         case S1AP_ProtocolIE_ID_id_S_TMSI:
             S_TMSI = ie->value.choice.S_TMSI;
+            break;
+        case S1AP_ProtocolIE_ID_id_LTE_NTN_TAI_Information:
+            ntn_satellite = true;
+            break;
+        case S1AP_ProtocolIE_ID_id_CoarseUELocationRequested:
+            ntn_coarse_loc = true;
+            break;
+        case S1AP_ProtocolIE_ID_id_Coverage_Level:
+            ntn_cov_ext = true;
             break;
         default:
             break;
@@ -726,6 +763,37 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
     ogs_info("    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d] TAC[%d] CellID[0x%x]",
         enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id,
         enb_ue->saved.tai.tac, enb_ue->saved.e_cgi.cell_id);
+
+    /* Resolve against this S1 association and PLMN, never a global TAC. */
+    {
+        const mme_ntn_cfg_t *cfg = &mme_self()->ntn;
+        uint32_t cell = enb_ue->saved.e_cgi.cell_id;
+        bool nb = ogs_access_tacs_match(&cfg->nbiot_cells, cell);
+        bool wb = ogs_access_tacs_match(&cfg->lte_cells, cell);
+        uint8_t candidates[OGS_MAX_NUM_OF_SUPPORTED_TA];
+        unsigned count = 0;
+        int k;
+        for (k = 0; k < enb->num_of_supported_ta_list; k++) {
+            ogs_eps_tai_t *ta = &enb->supported_ta_list[k];
+            if (ta->tac == enb_ue->saved.tai.tac &&
+                !memcmp(&ta->plmn_id, &enb_ue->saved.tai.plmn_id,
+                    sizeof(ta->plmn_id)))
+                candidates[count++] = enb->supported_rat[k];
+        }
+        enb_ue->access_rat = ogs_gtp2_resolve_access(candidates, count, nb, wb,
+            ogs_access_tacs_match(&cfg->nbiot_tacs, enb_ue->saved.tai.tac));
+        if (!enb_ue->access_rat) {
+            ogs_error("Unresolved S1 RAT for TAC %u cell %u",
+                    enb_ue->saved.tai.tac, cell);
+            s1ap_send_error_indication1(enb_ue, S1AP_Cause_PR_protocol,
+                    S1AP_CauseProtocol_semantic_error);
+            if (enb_ue_new) enb_ue_remove(enb_ue);
+            return;
+        }
+    }
+    enb_ue->ntn_satellite = ntn_satellite;
+    enb_ue->ntn_coarse_loc_req = ntn_coarse_loc;
+    enb_ue->ntn_coverage_ext = ntn_cov_ext;
 
     if (s1ap_send_to_nas(enb_ue,
                 S1AP_ProcedureCode_id_initialUEMessage, NAS_PDU,
@@ -2516,9 +2584,10 @@ void s1ap_handle_ue_context_release_action(enb_ue_t *enb_ue)
     case S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK:
         ogs_debug("    Action: S1 normal release");
 
-        if (mme_ue)
+        if (mme_ue) {
             enb_ue_deassociate_mme_ue(enb_ue, mme_ue);
-        else
+            mme_ntn_ue_enter_idle(mme_ue);
+        } else
             ogs_error("No UE(mme-ue) context");
 
         enb_ue_remove(enb_ue);

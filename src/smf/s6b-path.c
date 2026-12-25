@@ -261,9 +261,9 @@ void smf_s6b_send_aar(smf_sess_t *sess, ogs_gtp_xact_t *xact)
     ret = fd_msg_avp_new(ogs_diam_rat_type, 0, &avp);
     ogs_assert(ret == 0);
 
-    switch (sess->gtp_rat_type) {
+    switch (ogs_gtp2_access_family(sess->gtp_rat_type)) {
     case OGS_GTP2_RAT_TYPE_EUTRAN:
-        val.i32 = OGS_DIAM_RAT_TYPE_EUTRAN;
+        val.i32 = ogs_gtp2_eutran_diameter_rat(sess->gtp_rat_type);
         break;
     case OGS_GTP2_RAT_TYPE_WLAN:
         val.i32 = OGS_DIAM_RAT_TYPE_WLAN;

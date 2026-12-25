@@ -67,6 +67,7 @@ libamf_sources = files('''
     metrics.c
     gnb-info.c
     ue-info.c
+    amf-ntn-admin.c
     ../../lib/metrics/prometheus/json_pager.c
 '''.split())
 
@@ -76,7 +77,9 @@ libamf = static_library('amf',
                     libsctp_dep,
                     libngap_dep,
                     libnas_5gs_dep,
-                    libsbi_dep],
+                    libsbi_dep,
+                    libdbi_dep,
+                    libciot_dep],
     install : false)
 
 libamf_dep = declare_dependency(
@@ -85,7 +88,9 @@ libamf_dep = declare_dependency(
                     libsctp_dep,
                     libngap_dep,
                     libnas_5gs_dep,
-                    libsbi_dep])
+                    libsbi_dep,
+                    libdbi_dep,
+                    libciot_dep])
 
 amf_sources = files('''
     app.c

@@ -1625,14 +1625,14 @@ static bool compare_ue_info(ogs_pfcp_node_t *node, smf_sess_t *sess)
         if (ogs_strcasecmp(node->dnn[i], sess->session.name) == 0) return true;
 
     for (i = 0; i < node->num_of_e_cell_id; i++)
-        if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_EUTRAN &&
+        if (ogs_gtp2_access_family(sess->gtp_rat_type) == OGS_GTP2_RAT_TYPE_EUTRAN &&
                 node->e_cell_id[i] == sess->e_cgi.cell_id) return true;
 
     for (i = 0; i < node->num_of_nr_cell_id; i++)
         if (node->nr_cell_id[i] == sess->nr_cgi.cell_id) return true;
 
     for (i = 0; i < node->num_of_tac; i++)
-        if ((sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_EUTRAN &&
+        if ((ogs_gtp2_access_family(sess->gtp_rat_type) == OGS_GTP2_RAT_TYPE_EUTRAN &&
                 node->tac[i] == sess->e_tai.tac) ||
             (node->tac[i] == sess->nr_tai.tac.v)) return true;
 
@@ -2543,7 +2543,8 @@ smf_sess_t *smf_sess_find_by_apn(smf_ue_t *smf_ue, char *apn, uint8_t rat_type)
 
     ogs_list_reverse_for_each(&smf_ue->sess_list, sess) {
         if (ogs_strcasecmp(sess->session.name, apn) == 0 &&
-            sess->gtp_rat_type == rat_type)
+            ogs_gtp2_access_family(sess->gtp_rat_type) ==
+                ogs_gtp2_access_family(rat_type))
             return sess;
     }
 

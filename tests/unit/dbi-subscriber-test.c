@@ -5,6 +5,7 @@
 
 static void subscriber_query(abts_case *tc, void *data)
 {
+#if !defined(OGS_HAVE_SQLITE)
     bson_t *query = ogs_dbi_subscriber_query("imsi-001010123456789");
 
     ABTS_PTR_NOTNULL(tc, query);
@@ -15,6 +16,8 @@ static void subscriber_query(abts_case *tc, void *data)
         bson_destroy(expected);
         bson_destroy(query);
     }
+#endif
+    (void)data;
 
     ABTS_PTR_EQUAL(tc, NULL, ogs_dbi_subscriber_query("msisdn-123"));
     ABTS_PTR_EQUAL(tc, NULL, ogs_dbi_subscriber_query("imsi-12A"));

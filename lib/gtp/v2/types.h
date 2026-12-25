@@ -338,15 +338,7 @@ int16_t ogs_gtp2_parse_flow_qos(
 int16_t ogs_gtp2_build_flow_qos(ogs_tlv_octet_t *octet,
     ogs_gtp2_flow_qos_t *flow_qos, void *data, int data_len);
 
-/* 8.17 RAT Type */
-#define OGS_GTP2_RAT_TYPE_UTRAN                                  1
-#define OGS_GTP2_RAT_TYPE_GERAN                                  2
-#define OGS_GTP2_RAT_TYPE_WLAN                                   3
-#define OGS_GTP2_RAT_TYPE_GAN                                    4
-#define OGS_GTP2_RAT_TYPE_HSPA_EVOLUTION                         5
-#define OGS_GTP2_RAT_TYPE_EUTRAN                                 6
-#define OGS_GTP2_RAT_TYPE_VIRTUAL                                7
-#define OGS_GTP2_RAT_TYPE_EUTRAN_NB_IOT                          8
+#include "rat.h"
 
 /* 8.19 EPS Bearer Level Traffic Flow Template (Bearer TFT)
  * See subclause 10.5.6.12 in 3GPP TS 24.008 [13]. */

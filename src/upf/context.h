@@ -35,6 +35,7 @@
 #include "timer.h"
 #include "upf-sm.h"
 #include "metrics.h"
+#include "upf-ntn-policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,6 +60,7 @@ typedef struct upf_context_s {
     struct upf_route_trie_node *ipv6_framed_routes;
 
     ogs_list_t sess_list;
+    upf_ntn_cfg_t ntn_cfg;
 } upf_context_t;
 
 /* trie mapping from IP framed routes to session. */
@@ -126,6 +128,7 @@ typedef struct upf_sess_s {
     /* Accounting: */
     upf_sess_urr_acc_t urr_acc[OGS_MAX_NUM_OF_URR]; /* FIXME: This probably needs to be mved to a hashtable or alike */
     char            *apn_dnn;            /* APN/DNN Item */
+    upf_ntn_ambr_bucket_t ntn_ambr;      /* Per-UE AMBR token bucket policer */
 } upf_sess_t;
 
 void upf_context_init(void);

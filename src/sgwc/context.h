@@ -113,6 +113,7 @@ typedef struct sgwc_bearer_s {
     ogs_lnode_t     to_modify_node;
 
     uint8_t         ebi;
+    bool            s11u;
 
     ogs_list_t      tunnel_list;
     ogs_pool_id_t   sess_id;

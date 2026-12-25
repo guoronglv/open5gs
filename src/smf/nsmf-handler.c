@@ -649,6 +649,9 @@ bool smf_nsmf_handle_update_sm_context(
         sess->n1SmBufFromUe = NULL;
     }
 
+    if (SmContextUpdateData->rat_type)
+        sess->sbi_rat_type = SmContextUpdateData->rat_type;
+
     if (SmContextUpdateData->ue_location &&
         SmContextUpdateData->ue_location->nr_location) {
         OpenAPI_nr_location_t *NrLocation =
@@ -2322,6 +2325,8 @@ bool smf_nsmf_handle_update_data_in_hsmf(
 
     sess->nsmf_param.an_type = HsmfUpdateData->an_type;
     sess->nsmf_param.rat_type = HsmfUpdateData->rat_type;
+    if (HsmfUpdateData->rat_type)
+        sess->sbi_rat_type = HsmfUpdateData->rat_type;
 
     servingNetwork = HsmfUpdateData->serving_network;
     if (servingNetwork && servingNetwork->mcc && servingNetwork->mnc)

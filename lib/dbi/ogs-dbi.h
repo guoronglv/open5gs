@@ -34,6 +34,7 @@
 #include "dbi/ims.h"
 #include "dbi/eir.h"
 #include "dbi/equipment-file.h"
+#include "dbi/ogs-sqlite.h"
 
 #undef OGS_DBI_INSIDE
 

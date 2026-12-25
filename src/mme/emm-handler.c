@@ -380,6 +380,19 @@ int emm_handle_attach_request(enb_ue_t *enb_ue, mme_ue_t *mme_ue,
     OGS_NAS_STORE_DATA(
             &mme_ue->pdn_connectivity_request, esm_message_container);
 
+    if (MME_UE_HAVE_IMSI(mme_ue) && !mme_ntn_authorize_ue_access(mme_ue, NULL)) {
+        ogs_warn("[%s] Rejected Attach by SQLite subscriber/TAC policy (TAC=%u)",
+                mme_ue->imsi_bcd, mme_ue->tai.tac);
+        r = nas_eps_send_attach_reject(enb_ue, mme_ue,
+                OGS_NAS_EMM_CAUSE_TRACKING_AREA_NOT_ALLOWED,
+                OGS_NAS_ESM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return OGS_ERROR;
+    }
+
+    mme_ntn_on_attach_request(mme_ue, attach_request);
+
     return OGS_OK;
 }
 
@@ -1011,6 +1024,18 @@ int emm_handle_tau_request(
 
         return OGS_OK;
     }
+
+    if (MME_UE_HAVE_IMSI(mme_ue) && !mme_ntn_authorize_ue_access(mme_ue, NULL)) {
+        ogs_warn("[%s] Rejected TAU by SQLite subscriber/TAC policy (TAC=%u)",
+                mme_ue->imsi_bcd, mme_ue->tai.tac);
+        r = nas_eps_send_tau_reject(enb_ue, mme_ue,
+                OGS_NAS_EMM_CAUSE_TRACKING_AREA_NOT_ALLOWED);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return OGS_ERROR;
+    }
+
+    mme_ntn_on_tau_request(mme_ue, tau_request);
 
     return OGS_OK;
 }

@@ -420,6 +420,7 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
              * the UEContextReleaseCommand/Complete with the eNB
              */
             CLEAR_S1_CONTEXT(mme_ue);
+            mme_ntn_ue_on_connected(mme_ue);
 
             r = s1ap_send_initial_context_setup_request(mme_ue);
             if (r != OGS_OK) {
@@ -1075,6 +1076,15 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
 
             ogs_debug("Uplink NAS Transport");
             ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
+            if (mme_self()->ntn.sms.enable &&
+                mme_ntn_handle_uplink_nas_transport_sms(
+                    mme_ue,
+                    message->emm.uplink_nas_transport.
+                        nas_message_container.buffer,
+                    message->emm.uplink_nas_transport.
+                        nas_message_container.length)) {
+                break;
+            }
             if (MME_SGSAP_IS_CONNECTED(mme_ue)) {
                 ogs_assert(OGS_OK ==
                     sgsap_send_uplink_unitdata(mme_ue, &message->emm.
@@ -1835,6 +1845,8 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
             /* Confirm GUTI */
             if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue))
                 mme_ue_confirm_guti(mme_ue);
+
+            mme_ntn_ue_on_connected(mme_ue);
 
             /* Confirm P-TMSI */
             if (MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {

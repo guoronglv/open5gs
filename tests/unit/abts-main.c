@@ -76,9 +76,11 @@ const struct testlist {
     abts_suite *(*func)(abts_suite *suite);
 } alltests[] = {
     {test_proto_message},
+#ifdef OGS_HAVE_MONGODB
     {test_dbi_subscriber},
     {test_dbi_subscriber_file},
     {test_dbi_equipment_file},
+#endif
     {test_s1ap_message},
     {test_nas_message},
     {test_gtp_message},
@@ -104,7 +106,9 @@ const struct testlist {
     {test_amf_config_update},
     {test_eir_config},
     {test_duration_config},
+#ifdef OGS_HAVE_MONGODB
     {test_pcc_rule_config},
+#endif
     {test_ipfw},
     {test_pfcp_rule},
     {NULL},

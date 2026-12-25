@@ -169,6 +169,9 @@ int ogs_dbi_mongodb_init(const char *db_uri)
         return OGS_ERROR;
     }
 
+    if (ogs_dbi_sqlite_uri_is_sqlite(db_uri))
+        return ogs_dbi_sqlite_init(db_uri);
+
     rv = ogs_mongoc_init(db_uri);
     if (rv != OGS_OK) {
         ogs_error("ogs_mongoc_init() failed");
@@ -190,6 +193,10 @@ int ogs_dbi_mongodb_init(const char *db_uri)
 
 void ogs_dbi_mongodb_final(void)
 {
+    if (ogs_dbi_sqlite_is_enabled()) {
+        ogs_dbi_sqlite_final();
+        return;
+    }
     if (self.collection.subscriber) {
         mongoc_collection_destroy(self.collection.subscriber);
         self.collection.subscriber = NULL;

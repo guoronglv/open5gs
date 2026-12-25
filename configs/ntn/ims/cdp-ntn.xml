@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Kamailio CDP Diameter Peering with Open5GS SQLite HSS (Cx) & PCRF (Rx) -->
+<DiameterPeer
+    FQDN="ims.localdomain"
+    Realm="localdomain"
+    Vendor_Id="10415"
+    Product_Name="TIENCHU-Open5GS-NTN-IMS"
+    AcceptUnknownPeers="1"
+    DropUnknownOnDisconnect="1"
+    Tc="10"
+    Workers="2"
+    QueueLength="8">
+
+    <Peer FQDN="hss.localdomain" Realm="localdomain" port="3868" src_addr="127.0.0.1"/>
+    <Peer FQDN="pcrf.localdomain" Realm="localdomain" port="3868" src_addr="127.0.0.1"/>
+
+    <Acceptor port="3870" bind="127.0.0.1"/>
+
+    <!-- 3GPP Cx (16777216) & Rx (16777236) -->
+    <Auth id="16777216" vendor="10415"/>
+    <Auth id="16777236" vendor="10415"/>
+    <SupportedVendor vendor="10415"/>
+
+    <DefaultRoute FQDN="hss.localdomain" metric="10"/>
+</DiameterPeer>

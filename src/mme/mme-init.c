@@ -86,6 +86,9 @@ int mme_initialize(void)
     rv = s1ap_open();
     if (rv != OGS_OK) return OGS_ERROR;
 
+    rv = mme_ntn_runtime_open();
+    if (rv != OGS_OK) return OGS_ERROR;
+
     thread = ogs_thread_create(mme_main, NULL);
     if (!thread) return OGS_ERROR;
 
@@ -101,6 +104,8 @@ void mme_terminate(void)
     mme_event_term();
 
     ogs_thread_destroy(thread);
+
+    mme_ntn_runtime_close();
 
     mme_gtp_close();
     sgsap_close();
@@ -127,8 +132,11 @@ static void mme_main(void *data)
     ogs_fsm_init(&mme_sm, mme_state_initial, mme_state_final, 0);
 
     for ( ;; ) {
-        ogs_pollset_poll(ogs_runtime()->pollset,
-                ogs_timer_mgr_next(ogs_runtime()->timer_mgr));
+        /* Cap idle wait at 200 ms so the NTN admin/SCEF/SMS pollers run */
+        ogs_time_t next_to = ogs_timer_mgr_next(ogs_runtime()->timer_mgr);
+        if (next_to > ogs_time_from_msec(200))
+            next_to = ogs_time_from_msec(200);
+        ogs_pollset_poll(ogs_runtime()->pollset, next_to);
 
         /*
          * After ogs_pollset_poll(), ogs_timer_mgr_expire() must be called.
@@ -142,6 +150,7 @@ static void mme_main(void *data)
          * not calling ogs_timer_mgr_expire().
          */
         ogs_timer_mgr_expire(ogs_runtime()->timer_mgr);
+        mme_ntn_periodic_tick();
 
         for ( ;; ) {
             mme_event_t *e = NULL;

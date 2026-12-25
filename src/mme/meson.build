@@ -45,6 +45,7 @@ libmme_sources = files('''
     mme-sm.h
     mme-path.h
     metrics.h
+    mme-ntn-ciot.h
 
     mme-init.c
     mme-event.c
@@ -77,12 +78,15 @@ libmme_sources = files('''
     mme-gtp-path.c
     mme-s11-build.c
     mme-s11-handler.c
+    mme-s11u.c
     mme-sm.c
     mme-path.c
     sbc-handler.c
     metrics.c
     enb-info.c
     ue-info.c
+    mme-ntn-ciot.c
+    mme-ntn-admin.c
     ../../lib/metrics/prometheus/json_pager.c
 '''.split())
 
@@ -95,7 +99,9 @@ libmme = static_library('mme',
                     libdiameter_s6a_dep,
                     libdiameter_s13_dep,
                     libgtp_dep,
-                    libsbi_dep],
+                    libsbi_dep,
+                    libdbi_dep,
+                    libciot_dep],
     install : false)
 
 libmme_dep = declare_dependency(
@@ -107,7 +113,9 @@ libmme_dep = declare_dependency(
                     libdiameter_s6a_dep,
                     libdiameter_s13_dep,
                     libsbi_dep,
-                    libgtp_dep])
+                    libgtp_dep,
+                    libdbi_dep,
+                    libciot_dep])
 
 mme_sources = files('''
     app-init.c

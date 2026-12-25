@@ -22,6 +22,25 @@
 #include "sbi-path.h"
 #include "nas-path.h"
 
+/* Location is per UE. A single gNB may serve multiple access types. */
+static bool nr_location_has_ntn(
+        const NGAP_UserLocationInformationNR_t *location)
+{
+    int i;
+    if (!location || !location->iE_Extensions)
+        return false;
+    for (i = 0; i < OGS_ASN_LIST_COUNT(location->iE_Extensions); i++) {
+        NGAP_UserLocationInformationNR_ExtIEs_t *ext =
+            OGS_ASN_LIST_GET(location->iE_Extensions, i);
+        if (ext && ext->id == NGAP_ProtocolIE_ID_id_NRNTNTAIInformation &&
+            ext->extensionValue.present ==
+                NGAP_UserLocationInformationNR_ExtIEs__extensionValue_PR_NRNTNTAIInformation &&
+            ext->extensionValue.choice.NRNTNTAIInformation)
+            return true;
+    }
+    return false;
+}
+
 static bool gnb_plmn_id_is_foreign(
         const amf_supported_ta_t *ta_list, int num_of_ta)
 {
@@ -693,6 +712,7 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
     ran_ue->saved.nr_cgi_gnb_id_length = gnb->gnb_id_length;
     ogs_ngap_ASN_to_5gs_tai(
             UserLocationInformationNR->tAI, &ran_ue->saved.nr_tai);
+    ran_ue->nr_ntn_tai_present = nr_location_has_ntn(UserLocationInformationNR);
 
     ogs_info("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld] "
             "TAC[%d] CellID[0x%llx]",
@@ -868,6 +888,7 @@ void ngap_handle_uplink_nas_transport(
     ran_ue->saved.nr_cgi_gnb_id_length = gnb->gnb_id_length;
     ogs_ngap_ASN_to_5gs_tai(
             UserLocationInformationNR->tAI, &ran_ue->saved.nr_tai);
+    ran_ue->nr_ntn_tai_present = nr_location_has_ntn(UserLocationInformationNR);
 
     ogs_debug("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld] "
             "TAC[%d] CellID[0x%llx]",
@@ -3236,6 +3257,7 @@ void ngap_handle_path_switch_request(
     ran_ue->saved.nr_cgi_gnb_id_length = gnb->gnb_id_length;
     ogs_ngap_ASN_to_5gs_tai(
             UserLocationInformationNR->tAI, &ran_ue->saved.nr_tai);
+    ran_ue->nr_ntn_tai_present = nr_location_has_ntn(UserLocationInformationNR);
 
     /* Copy Stream-No/TAI/ECGI from ran_ue */
     amf_ue->gnb_ostream_id = ran_ue->gnb_ostream_id;
@@ -4940,6 +4962,7 @@ void ngap_handle_handover_notification(
     target_ue->saved.nr_cgi_gnb_id_length = gnb->gnb_id_length;
     ogs_ngap_ASN_to_5gs_tai(
             UserLocationInformationNR->tAI, &target_ue->saved.nr_tai);
+    target_ue->nr_ntn_tai_present = nr_location_has_ntn(UserLocationInformationNR);
 
     ogs_debug("    Source : RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld] ",
         (long long)source_ue->ran_ue_ngap_id,

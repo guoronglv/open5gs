@@ -186,6 +186,7 @@ void upf_n4_handle_session_establishment_request(
     }
     if (cause_value != OGS_PFCP_CAUSE_REQUEST_ACCEPTED)
         goto cleanup;
+    upf_ntn_refresh_sess_ambr(sess);
 
     ogs_pfcp_handle_create_bar(&sess->pfcp, &req->create_bar,
                 &cause_value, &offending_ie_value);
@@ -502,6 +503,7 @@ void upf_n4_handle_session_modification_request(
     }
     if (cause_value != OGS_PFCP_CAUSE_REQUEST_ACCEPTED)
         goto cleanup;
+    upf_ntn_refresh_sess_ambr(sess);
 
     ogs_pfcp_handle_create_bar(&sess->pfcp, &req->create_bar,
                 &cause_value, &offending_ie_value);

@@ -63,6 +63,13 @@ int gmm_handle_ul_nas_transport(
         ran_ue_t *ran_ue, amf_ue_t *amf_ue,
         ogs_nas_5gs_ul_nas_transport_t *ul_nas_transport);
 
+#ifndef AMF_NTN_SMS_H_GUARD
+#define AMF_NTN_SMS_H_GUARD
+void amf_ntn_sms_open(void);
+void amf_ntn_sms_close(void);
+void amf_ntn_sms_poll(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

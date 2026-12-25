@@ -1,2 +1,4 @@
 option('fuzzing', type: 'boolean', value: false, description: 'Enable fuzzing tests')
 option('lib_fuzzing_engine', type : 'string', value : '', description : 'Path to the libFuzzer engine library')
+option('sqlite', type : 'feature', value : 'enabled', description : 'Enable zero-MongoDB encrypted SQLite DBI backend (spaceborne/gateway)')
+option('mongodb', type : 'feature', value : 'auto', description : 'Enable MongoDB DBI backend (optional when sqlite is enabled)')

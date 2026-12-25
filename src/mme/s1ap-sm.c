@@ -91,7 +91,24 @@ void s1ap_state_operational(ogs_fsm_t *s, mme_event_t *e)
                 s1ap_handle_enb_configuration_update(enb, pdu);
                 break;
             case S1AP_ProcedureCode_id_initialUEMessage :
+                if (mme_ntn_inspect_initial_ue_message(
+                        enb, pdu, e->pkbuf, NULL, NULL)) {
+                    /* Procedure 52 RerouteNASRequest handled this message */
+                    break;
+                }
                 s1ap_handle_initial_ue_message(enb, pdu);
+                break;
+            case S1AP_ProcedureCode_id_RetrieveUEInformation:
+                mme_ntn_handle_retrieve_ue_information(enb, pdu);
+                break;
+            case S1AP_ProcedureCode_id_eNBCPRelocationIndication:
+                mme_ntn_handle_enb_cp_relocation_indication(enb, pdu);
+                break;
+            case S1AP_ProcedureCode_id_UEContextSuspend:
+                mme_ntn_handle_ue_context_suspend_request(enb, pdu);
+                break;
+            case S1AP_ProcedureCode_id_UEContextResume:
+                mme_ntn_handle_ue_context_resume_request(enb, pdu);
                 break;
             case S1AP_ProcedureCode_id_uplinkNASTransport :
                 s1ap_handle_uplink_nas_transport(enb, pdu);

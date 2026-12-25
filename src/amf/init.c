@@ -19,12 +19,14 @@
 
 #include "sbi-path.h"
 #include "ngap-path.h"
+#include "gmm-handler.h"
 #include "metrics.h"
 
 #include "ogs-metrics.h"
 #include "metrics/prometheus/json_pager.h"
 #include "gnb-info.h"
 #include "ue-info.h"
+#include "amf-ntn-admin.h"
 
 static ogs_thread_t *thread;
 static void amf_main(void *data);
@@ -71,6 +73,9 @@ int amf_initialize(void)
     rv = ngap_open();
     if (rv != OGS_OK) return rv;
 
+    amf_ntn_sms_open();
+    amf_ntn_admin_open();
+
     thread = ogs_thread_create(amf_main, NULL);
     if (!thread) return OGS_ERROR;
 
@@ -87,6 +92,9 @@ void amf_terminate(void)
     ogs_pollset_notify(ogs_runtime()->pollset);
     /* Wait for the worker's SBI grace period before closing SBI. */
     ogs_thread_destroy(thread);
+
+    amf_ntn_admin_close();
+    amf_ntn_sms_close();
 
     amf_sbi_close();
 
@@ -106,8 +114,11 @@ static void amf_main(void *data)
     ogs_fsm_init(&amf_sm, amf_state_initial, amf_state_final, 0);
 
     for ( ;; ) {
-        ogs_pollset_poll(ogs_runtime()->pollset,
-                ogs_timer_mgr_next(ogs_runtime()->timer_mgr));
+        /* Cap idle wait at 200 ms so the NAS-SMS SIP bridge is polled */
+        ogs_time_t next_to = ogs_timer_mgr_next(ogs_runtime()->timer_mgr);
+        if (next_to > ogs_time_from_msec(200))
+            next_to = ogs_time_from_msec(200);
+        ogs_pollset_poll(ogs_runtime()->pollset, next_to);
 
         /*
          * After ogs_pollset_poll(), ogs_timer_mgr_expire() must be called.
@@ -121,6 +132,8 @@ static void amf_main(void *data)
          * not calling ogs_timer_mgr_expire().
          */
         ogs_timer_mgr_expire(ogs_runtime()->timer_mgr);
+        amf_ntn_sms_poll();
+        amf_ntn_admin_poll();
 
         for ( ;; ) {
             amf_event_t *e = NULL;

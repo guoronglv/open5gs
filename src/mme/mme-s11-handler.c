@@ -562,7 +562,8 @@ void mme_s11_handle_create_session_response(
             fail_reason = "Missing EPS Bearer ID";
             goto fail;
         }
-        if (rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.presence == 0) {
+        if (!ogs_s11u_sgw_ie(&rsp->bearer_contexts_created[i], false)->presence &&
+            !rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.presence) {
             ogs_error("No SGW-S1U TEID");
             fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
             fail_reason = "Missing SGW-S1U TEID";
@@ -594,22 +595,32 @@ void mme_s11_handle_create_session_response(
             goto fail;
         }
 
-        /* Data Plane(UL) : SGW-S1U */
-        if (ogs_gtp2_f_teid_check(
-                &rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid) !=
-                OGS_OK) {
-            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
-            fail_reason = "Invalid SGW-S1U TEID";
-            goto fail;
-        }
-        sgw_s1u_teid = rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.data;
-        ogs_assert(sgw_s1u_teid);
-        bearer->sgw_s1u_teid = be32toh(sgw_s1u_teid->teid);
-        if (OGS_OK !=
-                ogs_gtp2_f_teid_to_ip(sgw_s1u_teid, &bearer->sgw_s1u_ip)) {
-            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
-            fail_reason = "Invalid SGW-S1U TEID";
-            goto fail;
+        if (bearer->mme_s11u_teid) {
+            if (!mme_s11u_accept(bearer, ogs_s11u_sgw_ie(
+                        &rsp->bearer_contexts_created[i], false))) {
+                fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                fail_reason = "Missing or invalid SGW S11-U endpoint";
+                goto fail;
+            }
+        } else {
+            /* Data Plane(UL) : SGW-S1U */
+            if (ogs_gtp2_f_teid_check(
+                    &rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid) !=
+                    OGS_OK) {
+                fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                fail_reason = "Invalid SGW-S1U TEID";
+                goto fail;
+            }
+            sgw_s1u_teid = rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.data;
+            ogs_assert(sgw_s1u_teid);
+            bearer->sgw_s1u_teid = be32toh(sgw_s1u_teid->teid);
+            if (OGS_OK !=
+                    ogs_gtp2_f_teid_to_ip(sgw_s1u_teid, &bearer->sgw_s1u_ip)) {
+                fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                fail_reason = "Invalid SGW-S1U TEID";
+                goto fail;
+            }
+
         }
 
         /* Data Plane(UL) : PGW-S5U */
@@ -835,6 +846,7 @@ void mme_s11_handle_modify_bearer_response(
      * Check Transaction
      ********************/
     ogs_assert(xact);
+    uint16_t pending_s11u = xact->s11u_ebi_mask;
     modify_action = xact->modify_action;
 
     mme_ue_id = OGS_POINTER_TO_UINT(xact->data);
@@ -850,7 +862,7 @@ void mme_s11_handle_modify_bearer_response(
     /************************
      * Getting Cause Value
      ************************/
-    if (rsp->cause.presence && rsp->cause.data) {
+    if (rsp->cause.presence && rsp->cause.data && rsp->cause.len >= 2) {
         ogs_gtp2_cause_t *cause = rsp->cause.data;
         ogs_assert(cause);
         session_cause = cause->value;
@@ -880,13 +892,15 @@ void mme_s11_handle_modify_bearer_response(
 
     cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
 
-    if (!mme_ue_from_teid) {
+    if (mme_ue_from_teid != mme_ue) {
         ogs_error("[%s] No Context in TEID [Cause:%d]",
                 mme_ue->imsi_bcd, session_cause);
         cause_value = OGS_GTP2_CAUSE_CONTEXT_NOT_FOUND;
     }
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
+        if (pending_s11u)
+            mme_s11u_abort(mme_ue);
         if (enb_ue)
             mme_send_delete_session_or_mme_ue_context_release(enb_ue, mme_ue);
         else
@@ -905,6 +919,8 @@ void mme_s11_handle_modify_bearer_response(
     }
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
+        if (pending_s11u)
+            mme_s11u_abort(mme_ue);
         if (enb_ue)
             mme_send_delete_session_or_mme_ue_context_release(enb_ue, mme_ue);
         else
@@ -919,6 +935,8 @@ void mme_s11_handle_modify_bearer_response(
 
     if (session_cause != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
         ogs_error("[%s] GTP Cause [VALUE:%d]", mme_ue->imsi_bcd, session_cause);
+        if (pending_s11u)
+            mme_s11u_abort(mme_ue);
         if (enb_ue)
             mme_send_delete_session_or_mme_ue_context_release(enb_ue, mme_ue);
         else
@@ -935,6 +953,35 @@ void mme_s11_handle_modify_bearer_response(
     ogs_debug("    MME_S11_TEID[%d] SGW_S11_TEID[%d]",
             mme_ue->mme_s11_teid, sgw_ue->sgw_s11_teid);
 
+    if (pending_s11u) {
+        bool valid = true;
+        for (int i = 0; i < OGS_BEARER_PER_UE; i++) {
+            ogs_gtp2_tlv_bearer_context_t *bc = &rsp->bearer_contexts_modified[i];
+            mme_bearer_t *b;
+            if (!bc->presence)
+                break;
+            b = bc->eps_bearer_id.presence ?
+                mme_bearer_find_by_ue_ebi(mme_ue, bc->eps_bearer_id.u8) : NULL;
+            if (!b || !b->s11u_modifying || b->ebi >= 16 || !(pending_s11u & (1u << b->ebi)) ||
+                !bc->cause.presence || !bc->cause.data || bc->cause.len < 2 ||
+                *(uint8_t *)bc->cause.data != OGS_GTP2_CAUSE_REQUEST_ACCEPTED ||
+                !mme_s11u_accept(b, ogs_s11u_sgw_ie(bc, true))) {
+                valid = false;
+                break;
+            }
+            pending_s11u &= ~(1u << b->ebi);
+        }
+        if (!valid || pending_s11u) {
+            mme_s11u_abort(mme_ue);
+            ogs_error("Missing or invalid S11-U Modify Bearer response");
+            if (enb_ue)
+                mme_send_delete_session_or_mme_ue_context_release(enb_ue, mme_ue);
+            return;
+        }
+        if (mme_ue->paging.type == MME_PAGING_TYPE_DOWNLINK_DATA_NOTIFICATION)
+            mme_send_after_paging(mme_ue, false);
+        mme_s11u_flush(mme_ue);
+    }
     switch (modify_action) {
     case OGS_GTP_MODIFY_IN_PATH_SWITCH_REQUEST:
         r = s1ap_send_path_switch_ack(mme_ue, false);

@@ -152,6 +152,9 @@ int ogs_dbi_session_data(
     rv = ogs_dbi_policy_session_data(
             supi, plmn_id, s_nssai, dnn, session_data);
     if (rv == OGS_NOTFOUND) {
+        if (ogs_dbi_sqlite_is_enabled())
+            return ogs_dbi_sqlite_session_data(
+                    supi, s_nssai, dnn, session_data);
         /* No policy matches. A subscriber that is not found is only a
          * warning, as it can be removed while the UE is attached. */
         rv = subscriber_session_data(supi, s_nssai, dnn, session_data);

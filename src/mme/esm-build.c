@@ -232,7 +232,11 @@ ogs_pkbuf_t *esm_build_activate_default_bearer_context_request(
         }
     }
 
-    if (pdn_address->pdn_type == OGS_PDU_SESSION_TYPE_IPV4) {
+    if (sess->ciot_non_ip) {
+        pdn_address->pdn_type = OGS_NAS_EPS_PDN_TYPE_NON_IP;
+        pdn_address->length = 1;
+        ogs_debug("    Non-IP (NIDD)");
+    } else if (pdn_address->pdn_type == OGS_PDU_SESSION_TYPE_IPV4) {
         pdn_address->addr = sess->paa.addr;
         pdn_address->length = OGS_NAS_PDU_ADDRESS_IPV4_LEN;
         ogs_debug("    IPv4");

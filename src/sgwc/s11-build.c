@@ -105,11 +105,17 @@ ogs_pkbuf_t *sgwc_s11_build_create_session_response(
             ul_tunnel->local_addr, ul_tunnel->local_addr6,
             &sgw_s1u_teid[i], &sgw_s1u_len[i]);
         ogs_assert(rv == OGS_OK);
-        rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.presence = 1;
-        rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.data =
-            &sgw_s1u_teid[i];
-        rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.len =
-            sgw_s1u_len[i];
+        ogs_gtp2_tlv_bearer_context_t *bc =
+            &rsp->bearer_contexts_created[i];
+        ogs_gtp2_tlv_f_teid_t *access = &bc->s1_u_enodeb_f_teid;
+        if (bearer->s11u) {
+            sgw_s1u_teid[i].interface_type = OGS_GTP2_F_TEID_S11_SGW_GTP_U;
+            access->presence = 0;
+            access = ogs_s11u_sgw_ie(bc, false);
+        }
+        access->presence = 1;
+        access->data = &sgw_s1u_teid[i];
+        access->len = sgw_s1u_len[i];
 
         /* Data Plane(UL) : PGW-S5U */
         memset(&pgw_s5u_teid[i], 0, sizeof(ogs_gtp2_f_teid_t));

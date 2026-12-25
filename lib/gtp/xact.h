@@ -163,6 +163,7 @@ typedef struct ogs_gtp_xact_s {
 #define OGS_GTP_MODIFY_IN_PATH_SWITCH_REQUEST 1
 #define OGS_GTP_MODIFY_IN_E_RAB_MODIFICATION 2
     int             modify_action;
+    uint16_t        s11u_ebi_mask;
 } ogs_gtp_xact_t;
 
 int ogs_gtp_xact_init(void);

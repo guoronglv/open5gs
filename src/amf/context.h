@@ -21,6 +21,7 @@
 #define AMF_CONTEXT_H
 
 #include "ogs-runtime.h"
+#include "access-tac.h"
 #include "ogs-sbi.h"
 #include "ogs-sctp.h"
 #include "ogs-ngap.h"
@@ -137,6 +138,25 @@ typedef struct amf_context_s {
         ogs_eir_action_e failure_action;
         ogs_eir_action_e missing_pei_action;
     } eir;
+
+    /* 5G NR-NTN (LEO <= 1000 km) extensions */
+    struct {
+        bool enabled;
+        ogs_access_tacs_t satellite_tacs;
+        char orbit[16];             /* leo | meo | geo | othersat | none */
+        uint32_t altitude_km;
+        uint32_t rtt_margin_s;      /* added to T3513/T3522/T3550/T3555/T3560/T3570 */
+        bool sms_enable;            /* SMS over NAS <-> IMS SIP MESSAGE bridge */
+        char ims_domain[128];
+        char sip_bind_addr[64];
+        uint16_t sip_bind_port;     /* default 5091 */
+        uint16_t sip_alt_nas_port;  /* sibling MME NAS-SMS bridge, default 5090 */
+        char sip_ims_peer_addr[64];
+        uint16_t sip_ims_peer_port; /* Kamailio, default 5060 */
+        char admin_bind_addr[64];
+        uint16_t admin_port;            /* Default 9092 (loopback live admin API) */
+        char snapshot_tsv_path[256];    /* 1 Hz status-amf.tsv for Web NMS */
+    } ntn;
 
 } amf_context_t;
 
@@ -334,6 +354,7 @@ struct ran_ue_s {
     } deactivation;
 
     /* Related Context */
+    bool            nr_ntn_tai_present;
     ogs_pool_id_t   gnb_id;
     ogs_pool_id_t   amf_ue_id;
 

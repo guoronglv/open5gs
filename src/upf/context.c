@@ -122,6 +122,7 @@ static void upf_sess_clear_ue_ip(upf_sess_t *sess)
 
 static int upf_context_prepare(void)
 {
+    upf_ntn_cfg_init(&self.ntn_cfg);
     return OGS_OK;
 }
 
@@ -178,6 +179,13 @@ int upf_context_parse_config(void)
                     /* handle config in pfcp library */
                 } else if (!strcmp(upf_key, "metrics")) {
                     /* handle config in metrics library */
+                } else if (!strcmp(upf_key, "ntn") ||
+                           !strcmp(upf_key, "policy")) {
+                    ogs_yaml_iter_t ntn_iter;
+                    ogs_yaml_iter_recurse(&upf_iter, &ntn_iter);
+                    rv = upf_ntn_parse_yaml(&ntn_iter, &self.ntn_cfg);
+                    if (rv != OGS_OK)
+                        return rv;
                 } else
                     ogs_warn("unknown key `%s`", upf_key);
             }

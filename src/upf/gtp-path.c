@@ -172,6 +172,12 @@ static void _gtpv1_tun_recv_common_one(ogs_socket_t fd, ogs_pkbuf_t *recvbuf, bo
     if (!sess)
         goto cleanup;
 
+    /* Enforce DL Multi-APN isolation & AMBR token-bucket policing */
+    if (upf_ntn_should_drop_dl_isolation(sess, recvbuf->data, recvbuf->len) ||
+        !upf_ntn_police_sess(sess, recvbuf->len, false)) {
+        goto cleanup;
+    }
+
     ogs_list_for_each(&sess->pfcp.pdr_list, pdr) {
         far = pdr->far;
         ogs_assert(far);
@@ -837,34 +843,38 @@ static void _gtpv1_u_recv_one(ogs_socket_t fd, ogs_sock_t *sock, ogs_pkbuf_t *pk
             dev = subnet->dev;
             ogs_assert(dev);
 
+            /* Enforce UL Multi-APN / UE-to-UE isolation & AMBR token-bucket policing */
+            if (upf_ntn_should_drop_ul_isolation(
+                        sess, pkbuf->data, pkbuf->len, &dst_sess) ||
+                !upf_ntn_police_sess(sess, pkbuf->len, true)) {
+                goto cleanup;
+            }
+
             /* Increment total & ul octets + pkts */
             for (i = 0; i < pdr->num_of_urr; i++)
                 upf_sess_urr_acc_add(sess, pdr->urr[i], pkbuf->len, true);
 
             /*
-             * If destined to another UE on the same subnet,
-             * hairpin back out.
-             *
-             * subnet is already resolved from the source UE
-             * (sess->ipv4->subnet or sess->ipv6->subnet).
-             * A cheap subnet check gates the session lookup so that
-             * normal internet traffic does not touch the hash table.
+             * If destined to another UE on the same non-isolated APN,
+             * hairpin back out (e.g. intra-satellite VoLTE/VoNR RTP).
              */
-            if (ip_h->ip_v == 4 && subnet->family == AF_INET) {
-                if (ogs_unlikely(
-                        (ip_h->ip_dst.s_addr & subnet->sub.mask[0]) ==
-                        subnet->sub.sub[0]))
-                    dst_sess = upf_sess_find_by_ipv4(ip_h->ip_dst.s_addr);
-            } else if (ip_h->ip_v == 6 && subnet->family == AF_INET6) {
-                struct ip6_hdr *ip6_h = (struct ip6_hdr *)ip_h;
-                uint32_t *dst6 = (void *)ip6_h->ip6_dst.s6_addr;
+            if (!dst_sess) {
+                if (ip_h->ip_v == 4 && subnet->family == AF_INET) {
+                    if (ogs_unlikely(
+                            (ip_h->ip_dst.s_addr & subnet->sub.mask[0]) ==
+                            subnet->sub.sub[0]))
+                        dst_sess = upf_sess_find_by_ipv4(ip_h->ip_dst.s_addr);
+                } else if (ip_h->ip_v == 6 && subnet->family == AF_INET6) {
+                    struct ip6_hdr *ip6_h = (struct ip6_hdr *)ip_h;
+                    uint32_t *dst6 = (void *)ip6_h->ip6_dst.s6_addr;
 
-                if (ogs_unlikely(
-                    (dst6[0] & subnet->sub.mask[0]) == subnet->sub.sub[0] &&
-                    (dst6[1] & subnet->sub.mask[1]) == subnet->sub.sub[1] &&
-                    (dst6[2] & subnet->sub.mask[2]) == subnet->sub.sub[2] &&
-                    (dst6[3] & subnet->sub.mask[3]) == subnet->sub.sub[3]))
-                    dst_sess = upf_sess_find_by_ipv6(dst6);
+                    if (ogs_unlikely(
+                        (dst6[0] & subnet->sub.mask[0]) == subnet->sub.sub[0] &&
+                        (dst6[1] & subnet->sub.mask[1]) == subnet->sub.sub[1] &&
+                        (dst6[2] & subnet->sub.mask[2]) == subnet->sub.sub[2] &&
+                        (dst6[3] & subnet->sub.mask[3]) == subnet->sub.sub[3]))
+                        dst_sess = upf_sess_find_by_ipv6(dst6);
+                }
             }
 
             if (ogs_unlikely(dst_sess != NULL) && dst_sess != sess) {

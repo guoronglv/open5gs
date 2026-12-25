@@ -127,6 +127,9 @@ int ogs_dbi_auth_info(char *supi, ogs_dbi_auth_info_t *auth_info)
     ogs_assert(supi);
     ogs_assert(auth_info);
 
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_auth_info(supi, auth_info);
+
     document = ogs_dbi_subscriber_find(supi);
     if (!document) {
         ogs_info("[%s] Cannot find subscriber", supi);
@@ -194,6 +197,9 @@ int ogs_dbi_update_sqn(char *supi, uint64_t sqn)
 
     ogs_assert(supi);
 
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_update_sqn(supi, sqn);
+
     subscriber = ogs_dbi_file_subscriber_find(supi);
     if (subscriber)
         return ogs_dbi_file_subscriber_update_sqn(subscriber, sqn);
@@ -234,6 +240,9 @@ int ogs_dbi_update_imeisv(char *supi, char *imeisv)
     bson_error_t error;
 
     ogs_assert(supi);
+
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_update_imeisv(supi, imeisv);
 
     /* No NF reads the IMEISV back, so do not keep it for a subscriber in
      * subscriber_file. In MongoDB, it is there for the operator. */
@@ -279,6 +288,9 @@ int ogs_dbi_update_mme(char *supi, char *mme_host, char *mme_realm,
     bson_error_t error;
 
     ogs_assert(supi);
+
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_update_mme(supi, mme_host, mme_realm, purge_flag);
 
     subscriber = ogs_dbi_file_subscriber_find(supi);
     if (subscriber)
@@ -327,6 +339,9 @@ int ogs_dbi_increment_sqn(char *supi)
     uint64_t max_sqn = OGS_MAX_SQN;
 
     ogs_assert(supi);
+
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_increment_sqn(supi);
 
     subscriber = ogs_dbi_file_subscriber_find(supi);
     if (subscriber)
@@ -386,6 +401,9 @@ int ogs_dbi_subscription_data(char *supi,
 
     ogs_assert(subscription_data);
     ogs_assert(supi);
+
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_subscription_data(supi, subscription_data);
 
     memset(subscription_data, 0, sizeof(*subscription_data));
 

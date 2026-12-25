@@ -18,9 +18,6 @@
 testunit_unit_sources = files('''
     abts-main.c
     proto-message-test.c
-    dbi-subscriber-test.c
-    dbi-subscriber-file-test.c
-    dbi-equipment-file-test.c
     s1ap-message-test.c
     nas-message-test.c
     gtp-message-test.c
@@ -46,10 +43,18 @@ testunit_unit_sources = files('''
     amf-config-update-test.c
     eir-config-test.c
     duration-config-test.c
-    pcc-rule-config-test.c
     ipfw-test.c
     pfcp-rule-test.c
 '''.split())
+
+if libmongoc_dep.found()
+    testunit_unit_sources += files('''
+        dbi-subscriber-test.c
+        dbi-subscriber-file-test.c
+        dbi-equipment-file-test.c
+        pcc-rule-config-test.c
+    '''.split())
+endif
 
 testunit_unit_exe = executable('unit',
     sources : testunit_unit_sources,
@@ -115,10 +120,12 @@ test('smf-unit', testunit_smf_exe, is_parallel : false, suite: 'unit')
 
 # These tests call ogs_runtime_initialize(), which initializes the core library
 # itself, so they cannot run in the 'unit' executable.
+testunit_runtime_sources = files('runtime-abts-main.c', 'runtime-init-test.c')
+if libmongoc_dep.found()
+    testunit_runtime_sources += files('runtime-external-file-test.c')
+endif
 testunit_runtime_exe = executable('runtime-unit',
-    sources : files('runtime-abts-main.c',
-                    'runtime-init-test.c',
-                    'runtime-external-file-test.c'),
+    sources : testunit_runtime_sources,
     c_args : testunit_core_cc_flags,
     include_directories : srcinc,
     dependencies : [libruntime_dep, libdbi_dep])

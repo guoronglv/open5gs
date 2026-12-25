@@ -35,6 +35,7 @@
 #include "gtp/v2/types.h"
 #include "gtp/v1/conv.h"
 #include "gtp/v2/conv.h"
+#include "gtp/v2/s11-u.h"
 #include "gtp/context.h"
 #include "gtp/v1/build.h"
 #include "gtp/v2/build.h"

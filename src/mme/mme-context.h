@@ -30,6 +30,7 @@
 #include "ogs-runtime.h"
 #include "ogs-sctp.h"
 #include "metrics.h"
+#include "mme-ntn-ciot.h"
 
 /* S1AP */
 #include "S1AP_Cause.h"
@@ -190,6 +191,7 @@ typedef struct mme_context_s {
         const char *dnn;            /* Emergency APN */
     } emergency;
     mme_eir_t eir;     /* Control EIR functionality */
+    mme_ntn_cfg_t ntn; /* LEO NTN & CIoT runtime configuration */
 } mme_context_t;
 
 typedef struct mme_sgsn_route_s {
@@ -318,6 +320,7 @@ typedef struct mme_enb_s {
     int             max_num_of_ostreams;/* SCTP Max num of outbound streams */
     uint16_t        ostream_id;         /* enb_ostream_id generator */
 
+    uint8_t         supported_rat[OGS_MAX_NUM_OF_SUPPORTED_TA];
     int             num_of_supported_ta_list;
     ogs_eps_tai_t   supported_ta_list[OGS_MAX_NUM_OF_SUPPORTED_TA];
 
@@ -430,6 +433,12 @@ struct enb_ue_s {
     /* Related Context */
     ogs_pool_id_t   enb_id;
     ogs_pool_id_t   mme_ue_id;
+
+    /* IoT-NTN / Rel-13 flags captured from InitialUEMessage before UE bind */
+    uint8_t         access_rat;
+    bool            ntn_satellite;
+    bool            ntn_coarse_loc_req;
+    bool            ntn_coverage_ext;
 };
 
 struct sgw_ue_s {
@@ -1045,6 +1054,9 @@ struct mme_ue_s {
      * in subsequent requests as per 3GPP TS 29.272 clause 7.1.6. */
     char            *hss_host;
     char            *hss_realm;
+
+    /* TIENCHU iot-EPC / LEO NTN per-UE CIoT & PSM/eDRX/RoHC runtime state */
+    mme_ue_ciot_t   ciot;
 };
 
 #define MME_UE_REMOVE_WITH_PAGING_FAIL(__mME) \
@@ -1125,6 +1137,7 @@ typedef struct mme_sess_s {
 
     /* PDN Address Allocation (PAA) */
     ogs_paa_t       paa;
+    bool            ciot_non_ip;
 
     /* Save Protocol Configuration Options from UE */
     struct {
@@ -1196,6 +1209,15 @@ typedef struct mme_bearer_s {
 
     uint32_t        enb_s1u_teid;
     ogs_ip_t        enb_s1u_ip;
+    uint32_t        mme_s11u_teid;
+    uint32_t        sgw_s11u_teid;
+    ogs_ip_t        sgw_s11u_ip;
+    ogs_lnode_t     s11u_node;
+    ogs_pkbuf_t     *s11u_pending;
+    ogs_pkbuf_t     *s11u_ul;
+    bool            s11u_modifying;
+    bool            s11u_release;
+    ogs_time_t      s11u_deadline;
     uint32_t        sgw_s1u_teid;
     ogs_ip_t        sgw_s1u_ip;
     uint32_t        pgw_s5u_teid;
@@ -1266,6 +1288,22 @@ typedef struct mme_bearer_s {
         ogs_list_t  xact_list;
     } update;
 } mme_bearer_t;
+
+bool mme_s11u_offer(mme_bearer_t *bearer, ogs_gtp2_tlv_f_teid_t *ie,
+        ogs_gtp2_f_teid_t *fteid);
+bool mme_s11u_accept(mme_bearer_t *bearer, ogs_gtp2_tlv_f_teid_t *ie);
+void mme_s11u_remove(mme_bearer_t *bearer);
+void mme_s11u_flush(mme_ue_t *ue);
+void mme_s11u_abort(mme_ue_t *ue);
+bool mme_ciot_send_ip(mme_ue_t *ue, mme_sess_t *sess, mme_bearer_t *bearer,
+        const uint8_t *data, size_t len);
+int mme_s11u_open(const char *address);
+void mme_s11u_close(void);
+void mme_s11u_expire(void);
+bool mme_s11u_send(mme_bearer_t *b, const uint8_t *packet, size_t len);
+bool mme_s11u_resume(enb_ue_t *ran, mme_ue_t *ue);
+bool mme_ciot_send_esm(mme_ue_t *ue, uint8_t ebi,
+        const uint8_t *payload, size_t len);
 
 void mme_context_init(void);
 void mme_context_final(void);

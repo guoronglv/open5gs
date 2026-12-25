@@ -127,12 +127,36 @@ static int amf_context_prepare(void)
 
     self.ngap_port = OGS_NGAP_SCTP_PORT;
 
+    /* NR-NTN defaults: NAS-SMS <-> IMS bridge on loopback, Kamailio on 5060 */
+    ogs_cpystrn(self.ntn.orbit, "none", sizeof(self.ntn.orbit));
+    self.ntn.sms_enable = true;
+    ogs_cpystrn(self.ntn.ims_domain, "ims.mnc070.mcc901.3gppnetwork.org",
+            sizeof(self.ntn.ims_domain));
+    ogs_cpystrn(self.ntn.sip_bind_addr, "127.0.0.1",
+            sizeof(self.ntn.sip_bind_addr));
+    self.ntn.sip_bind_port = 5091;
+    self.ntn.sip_alt_nas_port = 5090;
+    ogs_cpystrn(self.ntn.sip_ims_peer_addr, "127.0.0.1",
+            sizeof(self.ntn.sip_ims_peer_addr));
+    self.ntn.sip_ims_peer_port = 5060;
+    ogs_cpystrn(self.ntn.admin_bind_addr, "127.0.0.1",
+            sizeof(self.ntn.admin_bind_addr));
+    self.ntn.admin_port = 9092;
+    ogs_cpystrn(self.ntn.snapshot_tsv_path, "/tmp/srsepc/status-amf.tsv",
+            sizeof(self.ntn.snapshot_tsv_path));
+
     return OGS_OK;
 }
 
 static int amf_context_validation(void)
 {
     ogs_nas_gprs_timer_t gprs_timer;
+
+    if (self.ntn.enabled &&
+            ogs_access_parse_orbit(self.ntn.orbit) == OGS_ACCESS_GROUND) {
+        ogs_error("Invalid amf.ntn.orbit [%s]", self.ntn.orbit);
+        return OGS_ERROR;
+    }
 
     if (ogs_list_first(&self.ngap_list) == NULL &&
         ogs_list_first(&self.ngap_list6) == NULL) {
@@ -1163,6 +1187,73 @@ int amf_context_parse_config(void)
                         return OGS_ERROR;
                     }
                     self.amf_name = v;
+
+                } else if (!strcmp(amf_key, "ntn")) {
+                    ogs_yaml_iter_t ntn_iter;
+                    ogs_yaml_iter_recurse(&amf_iter, &ntn_iter);
+                    while (ogs_yaml_iter_next(&ntn_iter)) {
+                        const char *nk = ogs_yaml_iter_key(&ntn_iter);
+                        const char *nv = ogs_yaml_iter_value(&ntn_iter);
+                        if (!nk)
+                            continue;
+                        if (!strcmp(nk, "sms")) {
+                            ogs_yaml_iter_t sms_iter;
+                            ogs_yaml_iter_recurse(&ntn_iter, &sms_iter);
+                            while (ogs_yaml_iter_next(&sms_iter)) {
+                                const char *sk = ogs_yaml_iter_key(&sms_iter);
+                                const char *sv = ogs_yaml_iter_value(&sms_iter);
+                                if (!sk || !sv)
+                                    continue;
+                                if (!strcmp(sk, "enable"))
+                                    self.ntn.sms_enable =
+                                        !strcmp(sv, "true") || !strcmp(sv, "1");
+                                else if (!strcmp(sk, "ims_domain"))
+                                    ogs_cpystrn(self.ntn.ims_domain, sv,
+                                            sizeof(self.ntn.ims_domain));
+                                else if (!strcmp(sk, "sip_bind_addr"))
+                                    ogs_cpystrn(self.ntn.sip_bind_addr, sv,
+                                            sizeof(self.ntn.sip_bind_addr));
+                                else if (!strcmp(sk, "sip_bind_port"))
+                                    self.ntn.sip_bind_port = (uint16_t)atoi(sv);
+                                else if (!strcmp(sk, "sip_alt_nas_port"))
+                                    self.ntn.sip_alt_nas_port = (uint16_t)atoi(sv);
+                                else if (!strcmp(sk, "sip_ims_peer_addr"))
+                                    ogs_cpystrn(self.ntn.sip_ims_peer_addr, sv,
+                                            sizeof(self.ntn.sip_ims_peer_addr));
+                                else if (!strcmp(sk, "sip_ims_peer_port"))
+                                    self.ntn.sip_ims_peer_port = (uint16_t)atoi(sv);
+                                else
+                                    ogs_warn("unknown key `%s`", sk);
+                            }
+                        } else if (!strcmp(nk, "satellite_tacs")) {
+                            if (!ogs_access_tacs_parse(
+                                    &self.ntn.satellite_tacs, nv, 0xffffff)) {
+                                ogs_error("Invalid amf.ntn.satellite_tacs");
+                                return OGS_ERROR;
+                            }
+                        } else if (!nv) {
+                            continue;
+                        } else if (!strcmp(nk, "enabled")) {
+                            self.ntn.enabled =
+                                !strcmp(nv, "true") || !strcmp(nv, "1");
+                        } else if (!strcmp(nk, "orbit")) {
+                            ogs_cpystrn(self.ntn.orbit, nv,
+                                    sizeof(self.ntn.orbit));
+                        } else if (!strcmp(nk, "altitude_km")) {
+                            self.ntn.altitude_km = (uint32_t)atoi(nv);
+                        } else if (!strcmp(nk, "rtt_margin_s")) {
+                            self.ntn.rtt_margin_s = (uint32_t)atoi(nv);
+                        } else if (!strcmp(nk, "admin_bind_addr")) {
+                            ogs_cpystrn(self.ntn.admin_bind_addr, nv,
+                                    sizeof(self.ntn.admin_bind_addr));
+                        } else if (!strcmp(nk, "admin_port")) {
+                            self.ntn.admin_port = (uint16_t)atoi(nv);
+                        } else if (!strcmp(nk, "snapshot_tsv_path")) {
+                            ogs_cpystrn(self.ntn.snapshot_tsv_path, nv,
+                                    sizeof(self.ntn.snapshot_tsv_path));
+                        } else
+                            ogs_warn("unknown key `%s`", nk);
+                    }
 
                 } else if (!strcmp(amf_key, "time")) {
                     ogs_yaml_iter_t time_iter;
@@ -2782,6 +2873,17 @@ OpenAPI_rat_type_e amf_ue_rat_type(amf_ue_t *amf_ue)
         return OpenAPI_rat_type_NULL;
     }
 
+    if (gnb->rat_type == OpenAPI_rat_type_NR) {
+        switch (ogs_access_orbit(self.ntn.enabled, &self.ntn.satellite_tacs,
+                    amf_ue->nr_tai.tac.v, ran_ue->nr_ntn_tai_present,
+                    self.ntn.orbit)) {
+        case OGS_ACCESS_LEO: return OpenAPI_rat_type_NR_LEO;
+        case OGS_ACCESS_MEO: return OpenAPI_rat_type_NR_MEO;
+        case OGS_ACCESS_GEO: return OpenAPI_rat_type_NR_GEO;
+        case OGS_ACCESS_OTHER_SAT: return OpenAPI_rat_type_NR_OTHER_SAT;
+        default: break;
+        }
+    }
     return gnb->rat_type;
 }
 

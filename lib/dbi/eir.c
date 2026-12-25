@@ -487,6 +487,9 @@ int ogs_dbi_eir_check_equipment(
         return rv;
     }
 
+    if (ogs_dbi_sqlite_is_enabled())
+        return ogs_dbi_sqlite_eir_check_equipment(supi, pei, record);
+
     /* MongoDB is not used without db_uri */
     if (!ogs_mongoc()->collection.eir)
         return OGS_NOTFOUND;

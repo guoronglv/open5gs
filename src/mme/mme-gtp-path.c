@@ -164,6 +164,8 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
     }
 
     ogs_assert(mme_ue);
+    if (type == OGS_GTP2_MODIFY_BEARER_REQUEST_TYPE && xact->s11u_ebi_mask)
+        mme_s11u_abort(mme_ue);
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
 
     switch (type) {
@@ -434,7 +436,15 @@ int mme_gtp_send_modify_bearer_request(
         return OGS_ERROR;
     }
     xact->modify_action = modify_action;
-    xact->local_teid = mme_ue->gn.mme_gn_teid;
+    xact->local_teid = mme_ue->mme_s11_teid;
+    xact->s11u_ebi_mask = 0;
+    {
+        mme_bearer_t *b;
+        ogs_list_for_each_entry(&mme_ue->bearer_to_modify_list, b, to_modify_node) {
+            if (b->s11u_modifying && !b->enb_s1u_teid && b->ebi < 16)
+                xact->s11u_ebi_mask |= 1u << b->ebi;
+        }
+    }
     if (enb_ue)
         xact->enb_ue_id = enb_ue->id;
     else

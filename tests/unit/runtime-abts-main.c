@@ -27,7 +27,9 @@ const struct testlist {
     abts_suite *(*func)(abts_suite *suite);
 } alltests[] = {
     {test_runtime_init},
+#ifdef OGS_HAVE_MONGODB
     {test_runtime_external_file},
+#endif
     {NULL},
 };
 
