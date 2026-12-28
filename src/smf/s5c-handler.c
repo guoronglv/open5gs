@@ -744,6 +744,10 @@ void smf_s5c_handle_modify_bearer_request(
                 sess->sgw_s5c_teid, sess->smf_n4_teid);
     }
 
+    if (req->rat_type.presence) {
+        sess->gtp_rat_type = req->rat_type.u8;
+    }
+
     /* Check Modify Bearer */
     ogs_list_init(&sess->qos_flow_to_modify_list);
 

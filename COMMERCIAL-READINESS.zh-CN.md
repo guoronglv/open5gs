@@ -25,7 +25,7 @@
 
 各模板默认绑定 `mme.ntn.s11u_addr` 为 `127.0.0.2`，仅适用于本机组网。分布式部署应改为 SGW-U 可路由的本机单播地址，并双向放行 UDP 2152。每个 MME 实例绑定一个 IPv4 或 IPv6 地址。接入释放期间的短时缓存只保留每承载一个下行包，全局最多 256 个、最长 30 秒。修改承载期间每承载最多暂存一个上行容器。该机制不能替代 SGW 休眠期缓存。
 
-[TS 23.401 第 32 页](https://www.etsi.org/deliver/etsi_ts/123400_123499/123401/18.06.00_60/ts_123401v180600p.pdf#page=32) 要求 WB-E-UTRAN 与 NB-IoT 小区属于不同跟踪区。不同 PLMN 可复用 TAC 数字。同一 PLMN 同 TAC 的兼容模式依赖基站信令或小区映射，无法保证终端在两类无线接入间移动时触发 TAU。配置示例见 [README-NTN](README-NTN.md#s11-u-and-radio-access-selection)。
+[TS 23.401 第 32 页](https://www.etsi.org/deliver/etsi_ts/123400_123499/123401/18.06.00_60/ts_123401v180600p.pdf#page=32) 要求 WB-E-UTRAN 与 NB-IoT 小区属于不同跟踪区。不同 PLMN 可复用 TAC 数字。同一 PLMN 同 TAC 的兼容模式依赖基站信令或小区映射，无法保证终端在两类无线接入间移动时触发 TAU。配置示例见 [README-NTN](README.md#s11-u-and-radio-access-selection)。
 
 本机使用临时 Zig C 工具链运行了独立接入测试和 S11-U 协议测试。后者使用项目 GTPv2 与 TLV 编解码源码、临时内存和运行时适配器，核对四种报文的实际编码、标志长度、接口类型与零 TEID 拒绝。另用临时 Windows 套接字适配器、模拟 UE 和控制面回调验证 MME 收发模块的 IPv4 UDP 隧道中的 IPv4 和 IPv6 双向载荷、延迟上行、错误 TEID、对端地址错误、报文长度错误、目的地址不匹配、寻呼缓存、过期与清理。未运行完整 Linux 网元、真实鉴权加密、PFCP 联调、IPv6 外层隧道、跨厂商互通和容量长稳测试。
 

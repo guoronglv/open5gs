@@ -287,6 +287,7 @@ int s1ap_send_to_nas(enb_ue_t *enb_ue,
         mme_ue_from_stmsi->mac_failed = 0;
         if (rv == OGS_OK && !mac_failed) {
             mme_ue = mme_ue_from_stmsi;
+            mme_ue->integrity_verified = true;
             enb_ue_associate_mme_ue(enb_ue, mme_ue);
             memcpy(&mme_ue->tai, &enb_ue->saved.tai, sizeof(ogs_eps_tai_t));
             memcpy(&mme_ue->e_cgi, &enb_ue->saved.e_cgi, sizeof(ogs_e_cgi_t));
@@ -297,10 +298,14 @@ int s1ap_send_to_nas(enb_ue_t *enb_ue,
     ogs_assert(h);
 
     /* Intercept CIoT Control Plane Service Request (0x4D) & ESM Data Transport (0xEB) */
-    if (mme_ue && !mac_failed && security_header_type.integrity_protected &&
-        mme_ntn_handle_raw_nas_ciot(enb_ue, mme_ue, nasbuf)) {
-        ogs_pkbuf_free(nasbuf);
-        return OGS_OK;
+    if (mme_ue && !mac_failed && security_header_type.integrity_protected) {
+        bool prev_iv = mme_ue->integrity_verified;
+        mme_ue->integrity_verified = true;
+        if (mme_ntn_handle_raw_nas_ciot(enb_ue, mme_ue, nasbuf)) {
+            ogs_pkbuf_free(nasbuf);
+            return OGS_OK;
+        }
+        mme_ue->integrity_verified = prev_iv;
     }
 
     if (procedureCode == S1AP_ProcedureCode_id_initialUEMessage) {

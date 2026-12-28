@@ -49,6 +49,9 @@ libtestcommon_sources = files('''
     nas-security.c
 
     sgsap-build.c
+
+    test-bson.c
+    test-db-sqlite.c
 '''.split())
 
 libtestcommon_inc = include_directories('.')

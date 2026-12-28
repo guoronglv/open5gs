@@ -47,7 +47,7 @@ testunit_unit_sources = files('''
     pfcp-rule-test.c
 '''.split())
 
-if libmongoc_dep.found()
+if have_mongodb
     testunit_unit_sources += files('''
         dbi-subscriber-test.c
         dbi-subscriber-file-test.c
@@ -121,7 +121,7 @@ test('smf-unit', testunit_smf_exe, is_parallel : false, suite: 'unit')
 # These tests call ogs_runtime_initialize(), which initializes the core library
 # itself, so they cannot run in the 'unit' executable.
 testunit_runtime_sources = files('runtime-abts-main.c', 'runtime-init-test.c')
-if libmongoc_dep.found()
+if have_mongodb
     testunit_runtime_sources += files('runtime-external-file-test.c')
 endif
 testunit_runtime_exe = executable('runtime-unit',

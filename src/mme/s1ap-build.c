@@ -450,6 +450,18 @@ ogs_pkbuf_t *s1ap_build_downlink_nas_transport(
     return ogs_s1ap_encode(&pdu);
 }
 
+static bool bearer_has_sgw_s1u(
+        const mme_sess_t *sess, const mme_bearer_t *bearer)
+{
+    if (!bearer || (sess && sess->ciot_non_ip))
+        return false;
+    if (!bearer->sgw_s1u_teid)
+        return false;
+    if (!bearer->sgw_s1u_ip.ipv4 && !bearer->sgw_s1u_ip.ipv6)
+        return false;
+    return true;
+}
+
 static void fill_e_rab_to_be_setup(
         S1AP_E_RABToBeSetupItemCtxtSUReq_t *e_rab, mme_bearer_t *bearer)
 {
@@ -672,7 +684,7 @@ ogs_pkbuf_t *s1ap_build_initial_context_setup_request(
         if (sess)
             bearer = ogs_list_first(&sess->bearer_list);
 
-        if (sess && bearer) {
+        if (sess && bearer && bearer_has_sgw_s1u(sess, bearer)) {
             item = CALLOC(1, sizeof(*item));
             ogs_assert(item);
             ASN_SEQUENCE_ADD(E_RABToBeSetupListCtxtSUReq, item);
@@ -746,6 +758,9 @@ ogs_pkbuf_t *s1ap_build_initial_context_setup_request(
                             mme_ue->ebi_bitmap);
                     continue;
                 }
+
+                if (!bearer_has_sgw_s1u(sess, bearer))
+                    continue;
 
                 item = CALLOC(1, sizeof(*item));
                 ogs_assert(item);
@@ -1309,6 +1324,11 @@ ogs_pkbuf_t *s1ap_build_e_rab_setup_request(
 
     ogs_assert(esmbuf);
     ogs_assert(bearer);
+
+    if (!bearer_has_sgw_s1u(mme_sess_find_by_id(bearer->sess_id), bearer)) {
+        ogs_pkbuf_free(esmbuf);
+        return NULL;
+    }
 
     mme_ue = mme_ue_find_by_id(bearer->mme_ue_id);
     ogs_assert(mme_ue);
@@ -1887,6 +1907,9 @@ ogs_pkbuf_t *s1ap_build_e_rab_modification_confirm(mme_ue_t *mme_ue)
             S1AP_E_RABModifyItemBearerModConfIEs_t *item = NULL;
             S1AP_E_RABModifyItemBearerModConf_t *e_rab = NULL;
 
+            if (!bearer_has_sgw_s1u(sess, bearer))
+                continue;
+
             item = CALLOC(1, sizeof(*item));
             ogs_assert(item);
             ASN_SEQUENCE_ADD(E_RABModifyListBearerModConf, item);
@@ -2316,6 +2339,9 @@ ogs_pkbuf_t *s1ap_build_path_switch_ack(
             ogs_list_for_each(&sess->bearer_list, bearer) {
                 S1AP_E_RABToBeSwitchedULItemIEs_t *item = NULL;
                 S1AP_E_RABToBeSwitchedULItem_t *e_rab = NULL;
+
+                if (!bearer_has_sgw_s1u(sess, bearer))
+                    continue;
 
                 item = CALLOC(1, sizeof(*item));
                 ogs_assert(item);
@@ -2952,6 +2978,9 @@ ogs_pkbuf_t *s1ap_build_handover_request(
                         target_ue->enb_ue_s1ap_id, target_ue->mme_ue_s1ap_id);
                 continue;
             }
+
+            if (!bearer_has_sgw_s1u(sess, bearer))
+                continue;
 
             item = CALLOC(1, sizeof(*item));
             ogs_assert(item);

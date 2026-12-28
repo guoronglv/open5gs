@@ -24,6 +24,10 @@
 #ifndef TEST_COMMON_CONTEXT_H
 #define TEST_COMMON_CONTEXT_H
 
+#ifndef OGS_HAVE_MONGODB
+#include "test-bson.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -602,10 +602,12 @@ int ogs_dbi_parse_qos_profiles_conf(ogs_yaml_iter_t *parent)
                     ogs_error("Cannot read qos_profiles.media_type");
                     return OGS_ERROR;
                 }
-            } else if (!strcmp(profile_key, "qos_index")) {
+            } else if (!strcmp(profile_key, "qos_index") ||
+                       !strcmp(profile_key, "5qi") ||
+                       !strcmp(profile_key, "qci")) {
                 qos_index_string = ogs_yaml_iter_value(&profile_iter);
                 if (!qos_index_string) {
-                    ogs_error("Cannot read qos_profiles.qos_index");
+                    ogs_error("Cannot read qos_profiles.%s", profile_key);
                     return OGS_ERROR;
                 }
             } else {

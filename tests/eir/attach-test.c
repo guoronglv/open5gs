@@ -60,6 +60,7 @@ static const attach_case_t cases[] = {
         OGS_NAS_EMM_CAUSE_NETWORK_FAILURE },
 };
 
+#ifdef OGS_HAVE_MONGODB
 typedef struct fixture_s {
     bson_oid_t ids[2];
     unsigned int count;
@@ -129,6 +130,52 @@ static void fixture_remove(abts_case *tc, fixture_t *fixture)
         bson_destroy(query);
     }
 }
+#else
+typedef struct fixture_s {
+    char *pei[2];
+    char *supi[2];
+    unsigned int count;
+} fixture_t;
+
+static bool fixture_begin(abts_case *tc)
+{
+    bool removed = test_db_sqlite_eir_clear_pei(ATTACH_TEST_PEI) == OGS_OK;
+    if (!removed)
+        ABTS_FAIL(tc, "Cannot clear SQLite EIR attach fixture");
+    return removed;
+}
+
+static bool fixture_insert(abts_case *tc, fixture_t *fixture,
+        const char *pei, const char *supi, const char *status)
+{
+    unsigned int index = fixture->count;
+    bool inserted;
+
+    ogs_assert(index < OGS_ARRAY_SIZE(fixture->pei));
+    inserted = test_db_sqlite_eir_set(pei, supi, status, false) == OGS_OK;
+    if (!inserted) {
+        ABTS_FAIL(tc, "Cannot insert SQLite EIR attach fixture");
+        return false;
+    }
+    fixture->pei[index] = ogs_strdup(pei);
+    fixture->supi[index] = supi ? ogs_strdup(supi) : NULL;
+    fixture->count++;
+    return true;
+}
+
+static void fixture_remove(abts_case *tc, fixture_t *fixture)
+{
+    while (fixture->count) {
+        unsigned int index = --fixture->count;
+        if (test_db_sqlite_eir_remove(
+                    fixture->pei[index], fixture->supi[index]) != OGS_OK)
+            ABTS_FAIL(tc, "Cannot remove SQLite EIR attach fixture");
+        ogs_free(fixture->pei[index]);
+        if (fixture->supi[index])
+            ogs_free(fixture->supi[index]);
+    }
+}
+#endif
 
 static void attach_case(abts_case *tc, void *data)
 {

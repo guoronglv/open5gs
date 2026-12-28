@@ -16,6 +16,8 @@
 #include "mme-ntn-ciot.h"
 #include "ogs-dbi.h"
 
+#include "mme-gtp-path.h"
+#include "mme-path.h"
 #include "nas-path.h"
 #include "s1ap-path.h"
 
@@ -31,6 +33,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -149,7 +152,12 @@ static void write_status_tsv_snapshot(void)
         return;
 
     ensure_parent_dir_mode(tsv_path);
+#if !defined(_WIN32)
+    ogs_snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
+            tsv_path, (long)getpid());
+#else
     ogs_snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tsv_path);
+#endif
     fp = fopen(tmp_path, "wb");
     if (!fp)
         return;
@@ -232,7 +240,12 @@ static void write_status_tsv_snapshot(void)
         sess = mme_sess_first(mme_ue);
         if (sess && sess->session && sess->session->name) {
             apn_str = sess->session->name;
-            ipv4_host = be32toh(sess->paa.addr);
+            if (!sess->ciot_non_ip) {
+                if (sess->paa.session_type == OGS_PDU_SESSION_TYPE_IPV4V6)
+                    ipv4_host = be32toh(sess->paa.both.addr);
+                else if (sess->paa.session_type == OGS_PDU_SESSION_TYPE_IPV4)
+                    ipv4_host = be32toh(sess->paa.addr);
+            }
         }
 
         if (ogs_strcasecmp(apn_str, "ims") == 0) {
@@ -275,9 +288,6 @@ static void write_status_tsv_snapshot(void)
             (65533u > iot_ues) ? (65533u - iot_ues) : 0u, iot_ues);
 
     fflush(fp);
-#if !defined(_WIN32)
-    (void)fsync(fileno(fp));
-#endif
     fclose(fp);
     (void)rename(tmp_path, tsv_path);
 }
@@ -334,10 +344,17 @@ static int handle_admin_ue_control(
         }
         enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
         if (enb_ue) {
-            mme_ntn_ue_enter_idle(mme_ue);
-            s1ap_send_ue_context_release_command(
-                    enb_ue, S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
-                    S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+            mme_s11u_abort(mme_ue);
+            if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
+                enb_ue->relcause.group = S1AP_Cause_PR_nas;
+                enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
+                mme_send_release_access_bearer_or_ue_context_release(enb_ue);
+            } else {
+                mme_ntn_ue_enter_idle(mme_ue);
+                s1ap_send_ue_context_release_command(
+                        enb_ue, S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
+                        S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+            }
         }
         snprintf(json_out, json_cap, "{\"ok\":true}");
         return 200;
@@ -346,18 +363,39 @@ static int handle_admin_ue_control(
     if (strcmp(action, "detach") == 0 ||
         strcmp(action, "disable_and_detach") == 0) {
         g_admin_force_detaches++;
+        mme_s11u_abort(mme_ue);
         enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
-        if (enb_ue) {
+        if (enb_ue && SECURITY_CONTEXT_IS_VALID(mme_ue)) {
             mme_ue->detach_type = MME_DETACH_TYPE_MME_EXPLICIT;
             mme_ue->nas_eps.type = MME_EPS_TYPE_DETACH_REQUEST_TO_UE;
             mme_ue->nas_eps.detach.value =
                 OGS_NAS_DETACH_TYPE_TO_UE_RE_ATTACH_NOT_REQUIRED;
             (void)nas_eps_send_detach_request(mme_ue);
+            CLEAR_MME_UE_TIMER(mme_ue->t3422);
+        }
+        if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue) && mme_sess_count(mme_ue) > 0) {
+            int xact_count = mme_ue_xact_count(
+                    mme_ue, OGS_GTP_LOCAL_ORIGINATOR);
+            mme_gtp_send_delete_all_sessions(
+                    enb_ue, mme_ue,
+                    OGS_GTP_DELETE_SEND_RELEASE_WITH_UE_CONTEXT_REMOVE);
+            if (mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
+                    xact_count &&
+                !MME_SESSION_RELEASE_PENDING(mme_ue)) {
+                if (enb_ue) {
+                    s1ap_send_ue_context_release_command(
+                            enb_ue, S1AP_Cause_PR_nas, S1AP_CauseNas_detach,
+                            S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE, 0);
+                } else {
+                    MME_UE_REMOVE_WITH_PAGING_FAIL(mme_ue);
+                }
+            }
+        } else if (enb_ue) {
             s1ap_send_ue_context_release_command(
                     enb_ue, S1AP_Cause_PR_nas, S1AP_CauseNas_detach,
                     S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE, 0);
         } else {
-            mme_ue_remove(mme_ue);
+            MME_UE_REMOVE_WITH_PAGING_FAIL(mme_ue);
         }
         snprintf(json_out, json_cap, "{\"ok\":true}");
         return 200;
@@ -368,28 +406,170 @@ static int handle_admin_ue_control(
 }
 
 #if !defined(_WIN32)
+static bool extract_http_header(
+        const char *req, const char *hdr_end,
+        const char *name, char *out, size_t out_cap)
+{
+    size_t name_len;
+    const char *line;
+
+    if (!out || out_cap == 0)
+        return false;
+    out[0] = '\0';
+    if (!req || !hdr_end || !name)
+        return false;
+
+    name_len = strlen(name);
+    line = strstr(req, "\r\n");
+    if (!line || line >= hdr_end)
+        return false;
+    line += 2;
+
+    while (line < hdr_end) {
+        const char *eol = strstr(line, "\r\n");
+        if (!eol || eol > hdr_end)
+            eol = hdr_end;
+        if ((size_t)(eol - line) > name_len &&
+            ogs_strncasecmp(line, name, name_len) == 0 &&
+            line[name_len] == ':') {
+            const char *v = line + name_len + 1;
+            const char *ve = eol;
+            size_t vlen;
+            while (v < ve && (*v == ' ' || *v == '\t'))
+                v++;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t'))
+                ve--;
+            vlen = (size_t)(ve - v);
+            if (vlen >= out_cap)
+                vlen = out_cap - 1;
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        if (eol >= hdr_end)
+            break;
+        line = eol + 2;
+    }
+    return false;
+}
+
+static bool send_all_bytes(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+    int flags =
+#ifdef MSG_NOSIGNAL
+        MSG_NOSIGNAL;
+#else
+        0;
+#endif
+    while (off < len) {
+        ssize_t w = send(fd, buf + off, len - off, flags);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (w == 0)
+            return false;
+        off += (size_t)w;
+    }
+    return true;
+}
+
+static const char *http_status_reason(int status)
+{
+    switch (status) {
+    case 200:
+        return "OK";
+    case 400:
+        return "Bad Request";
+    case 401:
+        return "Unauthorized";
+    case 404:
+        return "Not Found";
+    default:
+        return "Error";
+    }
+}
+
 static void handle_admin_http_client(int cfd)
 {
     char req[4096];
     char body_buf[8192];
     char resp_hdr[512];
-    ssize_t n;
+    struct timeval tv;
+    size_t total = 0, content_len = 0;
+    bool have_hdr = false;
+    char *hdr_end = NULL;
     char method[16] = {0}, path[128] = {0};
-    const char *json_body;
+    const char *json_body = "";
+    const char *expected_tok;
     int status = 200;
     const char *ctype = "application/json; charset=utf-8";
 
-    n = recv(cfd, req, sizeof(req) - 1, 0);
-    if (n <= 0)
+    tv.tv_sec = 0;
+    tv.tv_usec = 50000;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    while (total < sizeof(req) - 1) {
+        ssize_t n = recv(cfd, req + total, sizeof(req) - 1 - total, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        total += (size_t)n;
+        req[total] = '\0';
+
+        if (!have_hdr) {
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) {
+                char cl_str[32];
+                have_hdr = true;
+                if (extract_http_header(req, hdr_end,
+                        "Content-Length", cl_str, sizeof(cl_str))) {
+                    unsigned long cl = strtoul(cl_str, NULL, 10);
+                    size_t max_body = sizeof(req) - 1 -
+                        (size_t)((hdr_end + 4) - req);
+                    content_len = (cl > max_body) ? max_body : (size_t)cl;
+                }
+            }
+        }
+        if (have_hdr) {
+            size_t rx_body = total - (size_t)((hdr_end + 4) - req);
+            if (rx_body >= content_len)
+                break;
+        }
+    }
+
+    if (total == 0)
         return;
-    req[n] = '\0';
+    req[total] = '\0';
 
     if (sscanf(req, "%15s %127s", method, path) != 2)
         return;
 
-    json_body = strstr(req, "\r\n\r\n");
-    json_body = json_body ? (json_body + 4) : "";
+    if (hdr_end)
+        json_body = hdr_end + 4;
     body_buf[0] = '\0';
+
+    expected_tok = getenv("EPC_ADMIN_TOKEN");
+    if (expected_tok && expected_tok[0] != '\0' &&
+        strncmp(path, "/api/admin", 10) == 0) {
+        char got_tok[256];
+        if (!hdr_end ||
+            !extract_http_header(req, hdr_end,
+                "X-EPC-Admin-Token", got_tok, sizeof(got_tok)) ||
+            strcmp(got_tok, expected_tok) != 0) {
+            status = 401;
+            snprintf(body_buf, sizeof(body_buf),
+                    "{\"ok\":false,\"error\":\"unauthorized\"}");
+            goto send_resp;
+        }
+    }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/healthz") == 0) {
         snprintf(body_buf, sizeof(body_buf),
@@ -442,18 +622,24 @@ static void handle_admin_http_client(int cfd)
         ogs_sms_record_t recs[64];
         size_t cnt = ogs_sms_nas_list_recent(recs, 64);
         size_t pos = 0, i;
-        pos += (size_t)snprintf(body_buf + pos, sizeof(body_buf) - pos,
-                "{\"ok\":true,\"sms\":[");
-        for (i = 0; i < cnt && pos + 256 < sizeof(body_buf); i++) {
+        int sn;
+
+        sn = snprintf(body_buf, sizeof(body_buf), "{\"ok\":true,\"sms\":[");
+        if (sn > 0 && (size_t)sn < sizeof(body_buf) - 4)
+            pos = (size_t)sn;
+        for (i = 0; i < cnt; i++) {
             char esc_txt[512], esc_dst[64];
             char from_s[20], to_s[20];
+
+            if (pos >= sizeof(body_buf) - 4)
+                break;
             json_escape(recs[i].text, esc_txt, sizeof(esc_txt));
             json_escape(recs[i].dest, esc_dst, sizeof(esc_dst));
             ogs_snprintf(from_s, sizeof(from_s), "%015llu",
                     (unsigned long long)recs[i].from_imsi);
             ogs_snprintf(to_s, sizeof(to_s), "%015llu",
                     (unsigned long long)recs[i].to_imsi);
-            pos += (size_t)snprintf(body_buf + pos, sizeof(body_buf) - pos,
+            sn = snprintf(body_buf + pos, sizeof(body_buf) - pos,
                     "%s{\"id\":%llu,\"from\":\"%s\",\"to\":\"%s\","
                     "\"dest\":\"%s\",\"text\":\"%s\",\"state\":\"%s\","
                     "\"ts\":%llu}",
@@ -461,6 +647,11 @@ static void handle_admin_http_client(int cfd)
                     (unsigned long long)recs[i].id,
                     from_s, to_s, esc_dst, esc_txt, recs[i].state,
                     (unsigned long long)recs[i].ts);
+            if (sn < 0 || (size_t)sn >= sizeof(body_buf) - pos - 4) {
+                body_buf[pos] = '\0';
+                break;
+            }
+            pos += (size_t)sn;
         }
         snprintf(body_buf + pos, sizeof(body_buf) - pos, "]}");
     } else if (strcmp(method, "POST") == 0 &&
@@ -480,15 +671,16 @@ static void handle_admin_http_client(int cfd)
         snprintf(body_buf, sizeof(body_buf), "{\"ok\":false,\"error\":\"not_found\"}");
     }
 
+send_resp:
     snprintf(resp_hdr, sizeof(resp_hdr),
             "HTTP/1.1 %d %s\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n",
-            status, (status == 200) ? "OK" : "Error",
+            status, http_status_reason(status),
             ctype, strlen(body_buf));
-    (void)send(cfd, resp_hdr, strlen(resp_hdr), 0);
-    (void)send(cfd, body_buf, strlen(body_buf), 0);
+    if (send_all_bytes(cfd, resp_hdr, strlen(resp_hdr)))
+        (void)send_all_bytes(cfd, body_buf, strlen(body_buf));
 }
 #endif
 

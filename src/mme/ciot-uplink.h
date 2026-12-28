@@ -20,9 +20,12 @@ static inline size_t ciot_build_gpdu(uint8_t *out, size_t capacity,
             memcmp(ip + 12, ipv4, 4))
             return 0;
     } else if ((ip[0] >> 4) == 6) {
+        int is_ll;
         if (!ipv6_prefix || len < 40 ||
-            (((size_t)ip[4] << 8) | ip[5]) != len - 40 ||
-            memcmp(ip + 8, ipv6_prefix, 8))
+            (((size_t)ip[4] << 8) | ip[5]) != len - 40)
+            return 0;
+        is_ll = (ip[8] == 0xfe && (ip[9] & 0xc0) == 0x80);
+        if (!is_ll && memcmp(ip + 8, ipv6_prefix, 8) != 0)
             return 0;
     } else {
         return 0;

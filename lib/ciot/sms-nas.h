@@ -35,6 +35,14 @@ typedef struct ogs_sms_record_s {
 typedef bool (*ogs_sms_send_cp_cb_f)(
         uint64_t to_imsi, const uint8_t *cp_pdu, size_t cp_len, void *user_data);
 
+/*
+ * Optional presence query callback implemented by MME / AMF:
+ *   0 = subscriber is NOT registered in this NF instance
+ *   1 = registered in this NF instance (currently IDLE / paging)
+ *   2 = registered in this NF instance (currently CONNECTED)
+ */
+typedef int (*ogs_sms_ue_presence_cb_f)(uint64_t imsi, void *user_data);
+
 typedef struct ogs_sms_nas_cfg_s {
     bool enable;
     char ims_domain[128];       /* e.g. "ims.mnc070.mcc901.3gppnetwork.org" */
@@ -50,6 +58,7 @@ int ogs_sms_nas_init(
         ogs_sms_send_cp_cb_f send_cp_cb,
         void *cb_user_data,
         bool open_sip_socket);
+void ogs_sms_nas_set_presence_cb(ogs_sms_ue_presence_cb_f presence_cb);
 void ogs_sms_nas_final(void);
 
 int ogs_sms_nas_sip_fd(void);

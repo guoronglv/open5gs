@@ -489,7 +489,7 @@ void mme_gtp_send_delete_all_sessions(
     ogs_assert(action);
 
     ogs_list_for_each_safe(&mme_ue->sess_list, next_sess, sess) {
-        if (MME_HAVE_SGW_S1U_PATH(sess)) {
+        if (MME_HAVE_SGW_DP_PATH(sess)) {
             mme_gtp_send_delete_session_request(enb_ue, sgw_ue, sess, action);
         } else {
             MME_SESS_CLEAR(sess);
@@ -739,17 +739,21 @@ void mme_local_release_enb_ue(enb_ue_t *enb_ue)
         }
     }
 
+    mme_s11u_abort(mme_ue);
     enb_ue_deassociate_mme_ue(enb_ue, mme_ue);
+    mme_ntn_ue_enter_idle(mme_ue);
     enb_ue_remove(enb_ue);
 
     /*
      * TS 24.301 5.3.5: supervise the periodic tracking area update from
      * the release of the NAS signalling connection. The mobile reachable
-     * timer is 4 minutes longer than T3412.
+     * timer is 4 minutes longer than T3412 (or extended T3412 when PSM granted).
      */
-    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_registered))
-        ogs_timer_start(mme_ue->t_mobile_reachable.timer,
-                ogs_time_from_sec(mme_self()->time.t3412.value + 240));
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_registered)) {
+        ogs_time_t dur = mme_ntn_mobile_reachable_duration(mme_ue);
+        if (dur > 0)
+            ogs_timer_start(mme_ue->t_mobile_reachable.timer, dur);
+    }
 }
 
 /*

@@ -45,6 +45,7 @@ static const registration_case_t registration_cases[] = {
         OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED },
 };
 
+#ifdef OGS_HAVE_MONGODB
 typedef struct registration_fixture_s {
     mongoc_collection_t *collection[3];
     bson_oid_t id[3];
@@ -149,6 +150,77 @@ static bool seed_registration(abts_case *tc, test_ue_t *ue, const char *pei,
     }
     return true;
 }
+#else
+typedef struct registration_fixture_s {
+    char *imsi;
+    char *pei[2];
+    char *supi[2];
+    unsigned int eir_count;
+} registration_fixture_t;
+
+static void remove_fixtures(abts_case *tc, registration_fixture_t *fixture)
+{
+    while (fixture->eir_count) {
+        unsigned int idx = --fixture->eir_count;
+        if (test_db_sqlite_eir_remove(
+                    fixture->pei[idx], fixture->supi[idx]) != OGS_OK)
+            ABTS_FAIL(tc, "Cannot remove SQLite EIR registration fixture");
+        ogs_free(fixture->pei[idx]);
+        if (fixture->supi[idx])
+            ogs_free(fixture->supi[idx]);
+    }
+    if (fixture->imsi) {
+        if (test_db_sqlite_remove(fixture->imsi) != OGS_OK)
+            ABTS_FAIL(tc, "Cannot remove SQLite registration subscriber");
+        ogs_free(fixture->imsi);
+        fixture->imsi = NULL;
+    }
+}
+
+static bool seed_registration(abts_case *tc, test_ue_t *ue, const char *pei,
+        const registration_case_t *test, registration_fixture_t *fixture)
+{
+    bson_t *document;
+
+    if (test_db_sqlite_remove(ue->imsi) != OGS_OK ||
+            test_db_sqlite_eir_clear_pei(pei) != OGS_OK) {
+        ABTS_FAIL(tc, "Cannot clear SQLite EIR registration identity");
+        return false;
+    }
+
+    document = test_db_new_simple(ue);
+    ABTS_PTR_NOTNULL(tc, document);
+    if (!document || test_db_insert_subscriber(ue, document) != OGS_OK) {
+        ABTS_FAIL(tc, "Cannot insert SQLite registration subscriber");
+        return false;
+    }
+    fixture->imsi = ogs_strdup(ue->imsi);
+
+    if (test->generic_status) {
+        if (test_db_sqlite_eir_set(
+                    pei, NULL, test->generic_status, false) != OGS_OK) {
+            ABTS_FAIL(tc, "Cannot insert generic SQLite EIR record");
+            return false;
+        }
+        fixture->pei[fixture->eir_count] = ogs_strdup(pei);
+        fixture->supi[fixture->eir_count] = NULL;
+        fixture->eir_count++;
+    }
+    if (test->specific_status) {
+        const char *spec_supi = test->other_supi ?
+            "imsi-999709999999999" : ue->supi;
+        if (test_db_sqlite_eir_set(
+                    pei, spec_supi, test->specific_status, false) != OGS_OK) {
+            ABTS_FAIL(tc, "Cannot insert specific SQLite EIR record");
+            return false;
+        }
+        fixture->pei[fixture->eir_count] = ogs_strdup(pei);
+        fixture->supi[fixture->eir_count] = ogs_strdup(spec_supi);
+        fixture->eir_count++;
+    }
+    return true;
+}
+#endif
 
 static bool send_ngap(abts_case *tc, ogs_socknode_t *ngap, ogs_pkbuf_t *buffer)
 {

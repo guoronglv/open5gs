@@ -350,6 +350,7 @@ ogs_nas_5gmm_cause_t gmm_handle_registration_request(amf_ue_t *amf_ue,
     amf_ue->gnb_ostream_id = ran_ue->gnb_ostream_id;
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
+    amf_ue->ntn_tai_present = ran_ue->nr_ntn_tai_present;
     amf_ue->ue_location_timestamp = ogs_time_now();
 
     /* Check TAI */
@@ -841,6 +842,7 @@ ogs_nas_5gmm_cause_t gmm_handle_service_request(amf_ue_t *amf_ue,
     amf_ue->gnb_ostream_id = ran_ue->gnb_ostream_id;
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
+    amf_ue->ntn_tai_present = ran_ue->nr_ntn_tai_present;
     amf_ue->ue_location_timestamp = ogs_time_now();
 
     /* Check TAI */
@@ -852,16 +854,16 @@ ogs_nas_5gmm_cause_t gmm_handle_service_request(amf_ue_t *amf_ue,
     }
     ogs_debug("    SERVED_TAI_INDEX[%d]", served_tai_index);
 
+    if (amf_ue_is_rat_restricted(amf_ue)) {
+        ogs_error("[%s] RAT restricted in Service Request",
+            AMF_UE_HAVE_SUCI(amf_ue) ? amf_ue->suci : "Unknown ID");
+        return OGS_5GMM_CAUSE_5GS_SERVICES_NOT_ALLOWED;
+    }
+
     ogs_info("[%s]    5G-S_GUTI[AMF_ID:0x%x,M_TMSI:0x%x]",
         AMF_UE_HAVE_SUCI(amf_ue) ? amf_ue->suci : "Unknown ID",
         ogs_amf_id_hexdump(&amf_ue->current.guti.amf_id),
         amf_ue->current.guti.m_tmsi);
-
-    if (amf_ue->supi && strncmp(amf_ue->supi, "imsi-", 5) == 0) {
-        uint64_t imsi_u64 = (uint64_t)strtoull(amf_ue->supi + 5, NULL, 10);
-        if (imsi_u64 != 0)
-            ogs_sms_nas_try_deliver_pending(imsi_u64);
-    }
 
     return OGS_5GMM_CAUSE_REQUEST_ACCEPTED;
 }
@@ -976,8 +978,12 @@ ogs_nas_5gmm_cause_t gmm_handle_service_update(
     if (amf_sess_xact_count(amf_ue) == xact_count) {
         r = nas_5gs_send_service_accept(amf_ue);
         /* A local send failure does not invalidate the Service Request. */
-        if (r != OGS_OK)
+        if (r != OGS_OK) {
             ogs_error("[%s] Cannot send Service Accept", amf_ue->supi);
+        } else {
+            amf_ntn_notify_rat_change(amf_ue);
+            amf_ntn_sms_flush_ue(amf_ue);
+        }
 
         /* The Accept can carry setup transfers saved before paging.
          * A later Service Request must not send them again. */
@@ -2094,6 +2100,31 @@ static uint8_t gmm_cause_from_access_control(ogs_plmn_id_t *plmn_id)
 }
 
 #ifndef gmm_handle_registration_request
+static int amf_sms_ue_presence_cb(uint64_t imsi, void *user_data)
+{
+    char supi[32];
+    amf_ue_t *amf_ue;
+    ran_ue_t *ran_ue;
+
+    (void)user_data;
+    if (imsi == 0)
+        return 0;
+
+    ogs_snprintf(supi, sizeof(supi), "imsi-%015llu",
+            (unsigned long long)imsi);
+    amf_ue = amf_ue_find_by_supi(supi);
+    if (!amf_ue)
+        return 0;
+
+    ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+    if (!ran_ue || !RAN_UE_IS_SERVING(amf_ue, ran_ue) ||
+            !SECURITY_CONTEXT_IS_VALID(amf_ue) ||
+            !amf_ue->integrity_verified)
+        return 1;
+
+    return 2;
+}
+
 static bool amf_sms_send_cp_cb(
         uint64_t to_imsi, const uint8_t *cp_pdu, size_t cp_len, void *user_data)
 {
@@ -2114,9 +2145,11 @@ static bool amf_sms_send_cp_cb(
         return false;
 
     ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
-    if (!ran_ue) {
-        (void)ngap_send_paging(amf_ue);
-        return false; /* Keep queued in sms_nas until 5G Service Request */
+    if (!ran_ue || !RAN_UE_IS_SERVING(amf_ue, ran_ue) ||
+            !amf_ue->integrity_verified) {
+        if (CM_IDLE(amf_ue) && AMF_UE_HAVE_PAGING_PARAMETERS(amf_ue))
+            (void)ngap_send_paging(amf_ue);
+        return false; /* Keep queued in sms_nas until verified NAS connection */
     }
 
     memset(&message, 0, sizeof(message));
@@ -2136,25 +2169,126 @@ static bool amf_sms_send_cp_cb(
             ran_ue, amf_ue, nasbuf) == OGS_OK;
 }
 
+void amf_ntn_sms_flush_ue(amf_ue_t *amf_ue)
+{
+    ran_ue_t *ran_ue;
+    uint64_t imsi_u64;
+
+    if (!amf_ue || !amf_self()->ntn.sms_enable)
+        return;
+    if (!SECURITY_CONTEXT_IS_VALID(amf_ue) || !amf_ue->integrity_verified)
+        return;
+    ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+    if (!ran_ue || !RAN_UE_IS_SERVING(amf_ue, ran_ue))
+        return;
+
+    if (amf_ue->supi && strncmp(amf_ue->supi, "imsi-", 5) == 0) {
+        imsi_u64 = (uint64_t)strtoull(amf_ue->supi + 5, NULL, 10);
+        if (imsi_u64 != 0)
+            ogs_sms_nas_try_deliver_pending(imsi_u64);
+    }
+}
+
+void amf_ntn_notify_rat_change(amf_ue_t *amf_ue)
+{
+    OpenAPI_rat_type_e cur_rat;
+    amf_sess_t *sess = NULL;
+    ran_ue_t *ran_ue = NULL;
+
+    /* RAT changes only matter when NTN access is configured */
+    if (!amf_ue || !amf_self()->ntn.enabled)
+        return;
+
+    cur_rat = amf_ue_rat_type(amf_ue);
+    if (cur_rat == OpenAPI_rat_type_NULL)
+        return;
+
+    if (amf_ue->last_reported_rat_type == OpenAPI_rat_type_NULL) {
+        amf_ue->last_reported_rat_type = cur_rat;
+        return;
+    }
+
+    if (amf_ue->last_reported_rat_type == cur_rat)
+        return;
+
+    amf_ue->last_reported_rat_type = cur_rat;
+
+    if (amf_ue_find_by_id(amf_ue->id) != amf_ue)
+        return;
+
+    ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+
+    ogs_list_for_each(&amf_ue->sess_list, sess) {
+        if (SESSION_CONTEXT_IN_SMF(sess)) {
+            amf_nsmf_pdusession_sm_context_param_t param;
+            int r;
+
+            memset(&param, 0, sizeof(param));
+            param.ue_location = true;
+            param.ue_timezone = true;
+
+            r = amf_sess_sbi_discover_and_send(
+                    OpenAPI_service_name_nsmf_pdusession, NULL,
+                    amf_nsmf_pdusession_build_update_sm_context,
+                    ran_ue, sess, AMF_UPDATE_SM_CONTEXT_MODIFIED, &param);
+            if (r != OGS_OK)
+                ogs_warn("[%s:%d] Cannot send RAT change UpdateSMContext [%d]",
+                        amf_ue->supi ? amf_ue->supi : "unknown", sess->psi, r);
+        }
+    }
+}
+
 void amf_ntn_sms_open(void)
 {
+    static bool base_timers_saved = false;
+    static ogs_time_t base_t3513 = 0;
+    static ogs_time_t base_t3522 = 0;
+    static ogs_time_t base_t3550 = 0;
+    static ogs_time_t base_t3555 = 0;
+    static ogs_time_t base_t3560 = 0;
+    static ogs_time_t base_t3570 = 0;
     ogs_sms_nas_cfg_t cfg;
     const amf_context_t *ctx = amf_self();
+
+    if (!base_timers_saved) {
+        base_t3513 = amf_timer_cfg(AMF_TIMER_T3513)->duration;
+        base_t3522 = amf_timer_cfg(AMF_TIMER_T3522)->duration;
+        base_t3550 = amf_timer_cfg(AMF_TIMER_T3550)->duration;
+        base_t3555 = amf_timer_cfg(AMF_TIMER_T3555)->duration;
+        base_t3560 = amf_timer_cfg(AMF_TIMER_T3560)->duration;
+        base_t3570 = amf_timer_cfg(AMF_TIMER_T3570)->duration;
+        base_timers_saved = true;
+    }
+
+    amf_timer_cfg(AMF_TIMER_T3513)->duration = base_t3513;
+    amf_timer_cfg(AMF_TIMER_T3522)->duration = base_t3522;
+    amf_timer_cfg(AMF_TIMER_T3550)->duration = base_t3550;
+    amf_timer_cfg(AMF_TIMER_T3555)->duration = base_t3555;
+    amf_timer_cfg(AMF_TIMER_T3560)->duration = base_t3560;
+    amf_timer_cfg(AMF_TIMER_T3570)->duration = base_t3570;
 
     /* NR-NTN: lengthen the NAS timers by the service-link RTT margin. */
     if (ctx->ntn.enabled && ctx->ntn.rtt_margin_s > 0) {
         ogs_time_t margin = ogs_time_from_sec(ctx->ntn.rtt_margin_s);
-        amf_timer_cfg(AMF_TIMER_T3513)->duration += margin;
-        amf_timer_cfg(AMF_TIMER_T3522)->duration += margin;
-        amf_timer_cfg(AMF_TIMER_T3550)->duration += margin;
-        amf_timer_cfg(AMF_TIMER_T3555)->duration += margin;
-        amf_timer_cfg(AMF_TIMER_T3560)->duration += margin;
-        amf_timer_cfg(AMF_TIMER_T3570)->duration += margin;
+        amf_timer_cfg(AMF_TIMER_T3513)->duration = base_t3513 + margin;
+        amf_timer_cfg(AMF_TIMER_T3522)->duration = base_t3522 + margin;
+        amf_timer_cfg(AMF_TIMER_T3550)->duration = base_t3550 + margin;
+        amf_timer_cfg(AMF_TIMER_T3555)->duration = base_t3555 + margin;
+        amf_timer_cfg(AMF_TIMER_T3560)->duration = base_t3560 + margin;
+        amf_timer_cfg(AMF_TIMER_T3570)->duration = base_t3570 + margin;
         ogs_info("AMF NR-NTN [orbit=%s alt=%ukm]: NAS timers +%us RTT margin",
                 ctx->ntn.orbit, ctx->ntn.altitude_km, ctx->ntn.rtt_margin_s);
     }
 
     ogs_ciot_init();
+
+    if (ogs_config()->db_uri &&
+        ogs_dbi_sqlite_uri_is_sqlite(ogs_config()->db_uri) &&
+        !ogs_dbi_sqlite_is_enabled()) {
+        if (ogs_dbi_sqlite_init(ogs_config()->db_uri) != OGS_OK)
+            ogs_warn("AMF cannot open SQLite DBI");
+    }
+
     if (!ctx->ntn.sms_enable)
         return;
 
@@ -2169,13 +2303,8 @@ void amf_ntn_sms_open(void)
             sizeof(cfg.sip_ims_peer_addr));
     cfg.sip_ims_peer_port = ctx->ntn.sip_ims_peer_port; /* Kamailio IMS */
 
-    if (ogs_config()->db_uri &&
-        ogs_dbi_sqlite_uri_is_sqlite(ogs_config()->db_uri) &&
-        !ogs_dbi_sqlite_is_enabled()) {
-        if (ogs_dbi_sqlite_init(ogs_config()->db_uri) != OGS_OK)
-            ogs_warn("AMF cannot open SQLite DBI for SMS routing");
-    }
     ogs_sms_nas_init(&cfg, amf_sms_send_cp_cb, NULL, true);
+    ogs_sms_nas_set_presence_cb(amf_sms_ue_presence_cb);
 }
 
 void amf_ntn_sms_close(void)

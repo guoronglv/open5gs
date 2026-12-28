@@ -125,7 +125,7 @@ void esm_state_inactive(ogs_fsm_t *s, mme_event_t *e)
             ogs_debug("PDN disconnect request");
             ogs_debug("    IMSI[%s] PTI[%d] EBI[%d]",
                     mme_ue->imsi_bcd, sess->pti, bearer->ebi);
-            if (MME_HAVE_SGW_S1U_PATH(sess) || bearer->sgw_s11u_teid) {
+            if (MME_HAVE_SGW_DP_PATH(sess)) {
                 sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
                 ogs_assert(sgw_ue);
 
@@ -338,7 +338,7 @@ void esm_state_active(ogs_fsm_t *s, mme_event_t *e)
             ogs_debug("    IMSI[%s] PTI[%d] EBI[%d]",
                     mme_ue->imsi_bcd, sess->pti, bearer->ebi);
 
-            if (MME_HAVE_SGW_S1U_PATH(sess) || bearer->sgw_s11u_teid) {
+            if (MME_HAVE_SGW_DP_PATH(sess)) {
                 sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
                 ogs_assert(sgw_ue);
 

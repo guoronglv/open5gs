@@ -20,6 +20,7 @@
 #include "ngap-path.h"
 #include "ngap-build.h"
 #include "gmm-build.h"
+#include "gmm-handler.h"
 #include "nas-security.h"
 #include "nas-path.h"
 
@@ -214,6 +215,9 @@ int nas_5gs_send_registration_accept(amf_ue_t *amf_ue)
     /* The UE may use this GUTI before sending Registration Complete. */
     if (rv == OGS_OK && amf_ue->next.m_tmsi)
         amf_ue_publish_next_guti(amf_ue);
+
+    if (rv == OGS_OK && amf_ue->t3550.retry_count == 0)
+        amf_ntn_notify_rat_change(amf_ue);
 
     return rv;
 }

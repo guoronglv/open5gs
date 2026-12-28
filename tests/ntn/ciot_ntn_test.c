@@ -21,6 +21,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sqlite3.h>
+#if defined(_WIN32)
+#include <process.h>
+#define NTN_GETPID() ((unsigned long)_getpid())
+#else
+#include <unistd.h>
+#define NTN_GETPID() ((unsigned long)getpid())
+#endif
 
 #define NTN_ASSERT(cond) \
     do { \
@@ -30,9 +37,32 @@
         } \
     } while (0)
 
+static char g_test_db_path[256];
+static char g_test_snap_path[256];
+
 static uint64_t g_last_mt_sms_imsi = 0;
 static uint8_t g_last_mt_sms_pdu[300];
 static size_t g_last_mt_sms_len = 0;
+
+static void cleanup_test_files(const char *db_path, const char *snap_path)
+{
+    char path_buf[300];
+
+    if (db_path && db_path[0]) {
+        (void)remove(db_path);
+        ogs_snprintf(path_buf, sizeof(path_buf), "%s.key", db_path);
+        (void)remove(path_buf);
+        ogs_snprintf(path_buf, sizeof(path_buf), "%s.sqn", db_path);
+        (void)remove(path_buf);
+        ogs_snprintf(path_buf, sizeof(path_buf), "%s-wal", db_path);
+        (void)remove(path_buf);
+        ogs_snprintf(path_buf, sizeof(path_buf), "%s-shm", db_path);
+        (void)remove(path_buf);
+    }
+    if (snap_path && snap_path[0]) {
+        (void)remove(snap_path);
+    }
+}
 
 static bool mock_sms_send_cp_cb(
         uint64_t to_imsi, const uint8_t *cp_pdu, size_t cp_len, void *user_data)
@@ -49,12 +79,13 @@ static bool mock_sms_send_cp_cb(
 static void test_secretbox_and_sqlite_dbi(void)
 {
     uint8_t master[32];
-    char enc_buf[256], dec_buf[128];
+    char enc_buf[256], dec_buf[128], resolved_apn[64];
     bool was_enc = false;
-    const char *db_path = "/tmp/open5gs_ntn_unit_test.db";
-    ogs_dbi_sqlite_sub_spec_t sub;
-    ogs_dbi_auth_info_t auth;
+    const char *db_path = g_test_db_path;
+    ogs_dbi_sqlite_sub_spec_t sub, edit_sub, sub3;
+    ogs_dbi_auth_info_t auth, orig_auth, edit_auth;
     ogs_ims_data_t ims;
+    ogs_msisdn_data_t msisdn_data;
     ogs_subscription_data_t sub_5g;
     ogs_session_data_t sess;
     ogs_s_nssai_t s_nssai;
@@ -73,14 +104,14 @@ static void test_secretbox_and_sqlite_dbi(void)
     NTN_ASSERT(was_enc == true);
     NTN_ASSERT(strcmp(dec_buf, "00112233445566778899aabbccddeeff") == 0);
 
-    (void)remove(db_path);
+    cleanup_test_files(db_path, NULL);
     NTN_ASSERT(ogs_dbi_sqlite_init(db_path) == OGS_OK);
 
     memset(&sub, 0, sizeof(sub));
     ogs_cpystrn(sub.name, "LEO-Phone-01", sizeof(sub.name));
     ogs_cpystrn(sub.auth, "mil", sizeof(sub.auth));
     ogs_cpystrn(sub.imsi, "901700000000001", sizeof(sub.imsi));
-    ogs_cpystrn(sub.msisdn, "8613900000001", sizeof(sub.msisdn));
+    ogs_cpystrn(sub.msisdn, "+8613900000001", sizeof(sub.msisdn));
     ogs_cpystrn(sub.key_hex, "00112233445566778899aabbccddeeff",
             sizeof(sub.key_hex));
     ogs_cpystrn(sub.op_type, "opc", sizeof(sub.op_type));
@@ -100,8 +131,16 @@ static void test_secretbox_and_sqlite_dbi(void)
 
     NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub, true, NULL, 0) == OGS_OK);
     NTN_ASSERT(ogs_dbi_sqlite_auth_info("imsi-901700000000001", &auth) == OGS_OK);
+    orig_auth = auth;
     NTN_ASSERT(ogs_dbi_sqlite_increment_sqn("901700000000001") == OGS_OK);
     NTN_ASSERT(ogs_dbi_sqlite_ims_data("901700000000001", &ims) == OGS_OK);
+    NTN_ASSERT(ims.num_of_msisdn == 1);
+    NTN_ASSERT(strcmp(ims.msisdn[0].bcd, "8613900000001") == 0);
+    ogs_ims_data_free(&ims);
+
+    NTN_ASSERT(ogs_dbi_sqlite_msisdn_data("8613900000001", &msisdn_data) == OGS_OK);
+    NTN_ASSERT(strcmp(msisdn_data.imsi.bcd, "901700000000001") == 0);
+
     NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
             "imsi-901700000000001", &sub_5g) == OGS_OK);
     NTN_ASSERT(sub_5g.num_of_slice == 1);
@@ -148,9 +187,24 @@ static void test_secretbox_and_sqlite_dbi(void)
             "imsi-901700000000001", &sub_5g) == OGS_OK);
     NTN_ASSERT(sub_5g.purge_flag == true);
 
-    /* NMS-style upsert must keep runtime IMEISV / MME location */
-    ogs_cpystrn(sub.name, "LEO-Phone-01b", sizeof(sub.name));
-    NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub, false, NULL, 0) == OGS_OK);
+    /*
+     * NMS-style upsert (is_create = false) with empty key_hex / op_hex must
+     * preserve original Ki and OPc as well as runtime IMEISV / MME location,
+     * and explicit sqn_hex must reset/lower in-memory SQN.
+     */
+    edit_sub = sub;
+    ogs_cpystrn(edit_sub.name, "LEO-Phone-01b", sizeof(edit_sub.name));
+    edit_sub.key_hex[0] = '\0';
+    edit_sub.op_hex[0] = '\0';
+    ogs_cpystrn(edit_sub.sqn_hex, "000000000010", sizeof(edit_sub.sqn_hex));
+    NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&edit_sub, false, NULL, 0) == OGS_OK);
+
+    memset(&edit_auth, 0, sizeof(edit_auth));
+    NTN_ASSERT(ogs_dbi_sqlite_auth_info("imsi-901700000000001", &edit_auth) == OGS_OK);
+    NTN_ASSERT(memcmp(edit_auth.k, orig_auth.k, OGS_KEY_LEN) == 0);
+    NTN_ASSERT(memcmp(edit_auth.opc, orig_auth.opc, OGS_KEY_LEN) == 0);
+    NTN_ASSERT(edit_auth.sqn == 0x10ULL);
+
     ogs_subscription_data_free(&sub_5g);
     memset(&sub_5g, 0, sizeof(sub_5g));
     NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
@@ -181,6 +235,7 @@ static void test_secretbox_and_sqlite_dbi(void)
 
     /* Wildcard subscriber advertises the IoT APN used by NB-IoT templates */
     ogs_cpystrn(sub.imsi, "901700000000002", sizeof(sub.imsi));
+    ogs_cpystrn(sub.msisdn, "8613900000002", sizeof(sub.msisdn));
     ogs_cpystrn(sub.allowed_apns, "*", sizeof(sub.allowed_apns));
     ogs_cpystrn(sub.slice_sd, "", sizeof(sub.slice_sd));
     NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub, true, NULL, 0) == OGS_OK);
@@ -195,6 +250,14 @@ static void test_secretbox_and_sqlite_dbi(void)
     NTN_ASSERT(found_iot);
     ogs_subscription_data_free(&sub_5g);
 
+    /* Empty sub_sd must NOT act as wildcard when req->sd != NO_SD */
+    memset(&s_nssai, 0, sizeof(s_nssai));
+    s_nssai.sst = 1;
+    s_nssai.sd = ogs_s_nssai_sd_from_string("010203");
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000002", &s_nssai, "iot", &sess) == OGS_ERROR);
+
     /* Multi-slice, per-DNN QoS/PCC and IMS IFC child tables */
     NTN_ASSERT(sqlite3_open(db_path, &raw) == SQLITE_OK);
     NTN_ASSERT(sqlite3_exec(raw,
@@ -206,11 +269,15 @@ static void test_secretbox_and_sqlite_dbi(void)
             "('901700000000001',1,'010203','internet',8,8,256,512),"
             "('901700000000001',2,'aabbcc','iot',9,8,64,128);"
             "INSERT INTO subscriber_pcc_rules("
-            "imsi,sst,sd,dnn,rule_id,qci,precedence,flow) VALUES"
+            "imsi,sst,sd,dnn,rule_id,qci,precedence,flow,flow_direction) VALUES"
+            "('901700000000001',1,'010203','internet','',8,5,"
+            "'permit out ip from any to assigned',3),"
             "('901700000000001',1,'010203','internet','allow-web',8,10,"
-            "'permit out ip from any to assigned');"
+            "'permit out ip from any to assigned',99);"
             "INSERT INTO subscriber_ifc("
             "imsi,priority,server_name,default_handling,method) VALUES"
+            "('901700000000001',5,'sip:bad<xml>.example',0,'INVITE'),"
+            "('901700000000001',6,'sip:as.ims.example:6060',0,''),"
             "('901700000000001',10,'sip:as.ims.example:6060',0,'INVITE');",
             NULL, NULL, NULL) == SQLITE_OK);
     sqlite3_close(raw);
@@ -239,6 +306,22 @@ static void test_secretbox_and_sqlite_dbi(void)
     NTN_ASSERT(sess.session.qos.index == 9);
     OGS_SESSION_DATA_FREE(&sess);
 
+    /* 4G PCRF (s_nssai == NULL) must iterate all slices and find 'iot' on slice 2 */
+    memset(&sess, 0, sizeof(sess));
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000001", NULL, "iot", &sess) == OGS_OK);
+    NTN_ASSERT(sess.session.qos.index == 9);
+    OGS_SESSION_DATA_FREE(&sess);
+
+    /* Authoritative subscriber_sessions in authorize_access (reject 'ims', resolve empty APN to 'internet') */
+    NTN_ASSERT(ogs_dbi_sqlite_authorize_access(
+            "901700000000001", "ims", 301, NULL, 0, NULL, NULL) == false);
+    memset(resolved_apn, 0, sizeof(resolved_apn));
+    NTN_ASSERT(ogs_dbi_sqlite_authorize_access(
+            "901700000000001", "", 301, resolved_apn, sizeof(resolved_apn),
+            NULL, NULL) == true);
+    NTN_ASSERT(strcmp(resolved_apn, "internet") == 0);
+
     s_nssai.sst = 1;
     s_nssai.sd = ogs_s_nssai_sd_from_string("010203");
     memset(&sess, 0, sizeof(sess));
@@ -248,7 +331,12 @@ static void test_secretbox_and_sqlite_dbi(void)
     NTN_ASSERT(sess.num_of_pcc_rule == 1);
     NTN_ASSERT(sess.pcc_rule[0].id &&
             strcmp(sess.pcc_rule[0].id, "allow-web") == 0);
+    NTN_ASSERT(sess.pcc_rule[0].qos.arp.priority_level >= 1 &&
+            sess.pcc_rule[0].qos.arp.priority_level <= 15);
+    NTN_ASSERT(sess.pcc_rule[0].qos.arp.pre_emption_capability != 0);
+    NTN_ASSERT(sess.pcc_rule[0].qos.arp.pre_emption_vulnerability != 0);
     NTN_ASSERT(sess.pcc_rule[0].num_of_flow == 1);
+    NTN_ASSERT(sess.pcc_rule[0].flow[0].direction == OGS_FLOW_BIDIRECTIONAL);
     OGS_SESSION_DATA_FREE(&sess);
 
     memset(&sess, 0, sizeof(sess));
@@ -266,6 +354,42 @@ static void test_secretbox_and_sqlite_dbi(void)
     NTN_ASSERT(ims.ifc[0].trigger_point.spt[0].method &&
             strcmp(ims.ifc[0].trigger_point.spt[0].method, "INVITE") == 0);
     ogs_ims_data_free(&ims);
+
+    /* Disabled subscriber must be rejected across all DBI query hooks */
+    NTN_ASSERT(ogs_dbi_sqlite_set_subscriber_enabled(
+            "901700000000002", false, NULL, 0) == OGS_OK);
+    NTN_ASSERT(ogs_dbi_sqlite_subscription_data(
+            "imsi-901700000000002", &sub_5g) == OGS_ERROR);
+    NTN_ASSERT(ogs_dbi_sqlite_session_data(
+            "imsi-901700000000002", NULL, "iot", &sess) == OGS_ERROR);
+    NTN_ASSERT(ogs_dbi_sqlite_msisdn_data(
+            "8613900000002", &msisdn_data) == OGS_ERROR);
+    NTN_ASSERT(ogs_dbi_sqlite_ims_data(
+            "901700000000002", &ims) == OGS_ERROR);
+
+    /* Delete subscriber + sync must evict from in-memory shards */
+    NTN_ASSERT(ogs_dbi_sqlite_delete_subscriber(
+            "901700000000002", NULL, 0) == OGS_OK);
+    NTN_ASSERT(ogs_dbi_sqlite_sync(true) == OGS_OK);
+    NTN_ASSERT(ogs_dbi_sqlite_auth_info(
+            "imsi-901700000000002", &auth) == OGS_ERROR);
+
+    /* External SQL DELETE (e.g. Web NMS) + sync(true) must also evict from shards */
+    sub3 = sub;
+    ogs_cpystrn(sub3.imsi, "901700000000003", sizeof(sub3.imsi));
+    ogs_cpystrn(sub3.msisdn, "8613900000003", sizeof(sub3.msisdn));
+    sub3.enabled = true;
+    NTN_ASSERT(ogs_dbi_sqlite_upsert_subscriber(&sub3, true, NULL, 0) == OGS_OK);
+    NTN_ASSERT(ogs_dbi_sqlite_auth_info(
+            "imsi-901700000000003", &auth) == OGS_OK);
+    NTN_ASSERT(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    NTN_ASSERT(sqlite3_exec(raw,
+            "DELETE FROM subscribers WHERE imsi='901700000000003';",
+            NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(raw);
+    NTN_ASSERT(ogs_dbi_sqlite_sync(true) == OGS_OK);
+    NTN_ASSERT(ogs_dbi_sqlite_auth_info(
+            "imsi-901700000000003", &auth) == OGS_ERROR);
 }
 
 static void test_cp_rohc_and_rate_ctrl(void)
@@ -373,7 +497,7 @@ static void test_cross_gen_sms_and_sip_bridge(void)
 
 static void test_ue_snapshot_and_psm_timers(void)
 {
-    const char *snap_path = "/tmp/open5gs_ntn_ue.snap";
+    const char *snap_path = g_test_snap_path;
     ogs_ue_snapshot_rec_t rec, *loaded = NULL;
     size_t count = 0;
     ogs_psm_edrx_cfg_t pcfg;
@@ -414,8 +538,16 @@ static void test_ue_snapshot_and_psm_timers(void)
 
 int main(void)
 {
+    unsigned long pid = NTN_GETPID();
+
     ogs_core_initialize();
     ogs_ciot_init();
+
+    ogs_snprintf(g_test_db_path, sizeof(g_test_db_path),
+            "/tmp/open5gs_ntn_unit_test_%lu.db", pid);
+    ogs_snprintf(g_test_snap_path, sizeof(g_test_snap_path),
+            "/tmp/open5gs_ntn_ue_%lu.snap", pid);
+    cleanup_test_files(g_test_db_path, g_test_snap_path);
 
     test_secretbox_and_sqlite_dbi();
     test_cp_rohc_and_rate_ctrl();
@@ -424,6 +556,7 @@ int main(void)
     test_ue_snapshot_and_psm_timers();
 
     ogs_dbi_sqlite_final();
+    cleanup_test_files(g_test_db_path, g_test_snap_path);
     ogs_ciot_final();
     ogs_core_terminate();
 

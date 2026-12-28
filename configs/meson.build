@@ -45,20 +45,41 @@ example_conf = '''
     transfer-error-case.yaml
 '''.split()
 
+# Without MongoDB the tests read their subscribers from an SQLite database
+# that the test program fills, one file per configuration.
 foreach file : example_conf
+    file_data = configuration_data()
+    file_data.merge_from(conf_data)
+    if have_mongodb
+        file_data.set('subscriber_source',
+            'subscriber_file: @0@/subscriber.yaml'.format(build_configs_dir))
+    else
+        file_data.set('subscriber_source',
+            'db_uri: sqlite://@0@'.format(join_paths(open5gs_build_dir,
+                'tests', file.split('.')[0] + '.db')))
+    endif
     gen = configure_file(
             input : file + '.in',
             output : file,
-            configuration : conf_data)
+            configuration : file_data)
 endforeach
 
 # These have the same content, except for where the network functions read
 # subscribers and equipment.
+sample_uri = 'db_uri: mongodb://localhost/open5gs'
+registration_subscribers = 'subscriber_file: @0@/subscriber.yaml\n'.format(build_configs_dir)
+registration_equipment = 'equipment_file: @0@/equipment.yaml'.format(build_configs_dir)
+registration_source = registration_subscribers + registration_equipment
+if not have_mongodb
+    sample_uri = 'db_uri: sqlite://@0@'.format(join_paths(open5gs_build_dir,
+            'tests', 'sample.db'))
+    registration_source = 'db_uri: sqlite://@0@'.format(join_paths(
+            open5gs_build_dir, 'tests', 'registration.db'))
+endif
+
 sample_conf = [
-    ['sample.yaml', 'db_uri: mongodb://localhost/open5gs'],
-    ['registration.yaml',
-        'subscriber_file: @0@/subscriber.yaml\n'.format(build_configs_dir) +
-        'equipment_file: @0@/equipment.yaml'.format(build_configs_dir)],
+    ['sample.yaml', sample_uri],
+    ['registration.yaml', registration_source],
 ]
 
 foreach conf : sample_conf

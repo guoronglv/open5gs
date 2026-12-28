@@ -154,6 +154,12 @@ static const lookup_case_t lookup_cases[] = {
     }
 };
 
+enum {
+    EIR_DUPLICATE_KEY = 11000,
+    EIR_DOCUMENT_VALIDATION_FAILURE = 121
+};
+
+#ifdef OGS_HAVE_MONGODB
 typedef struct fixture_s {
     bson_oid_t ids[3];
     unsigned int count;
@@ -224,6 +230,120 @@ static void fixture_end(abts_case *tc, fixture_t *fixture)
         bson_destroy(query);
     }
 }
+#else
+typedef struct fixture_s {
+    char *pei[3];
+    char *supi[3];
+    unsigned int count;
+} fixture_t;
+
+static bool fixture_begin(abts_case *tc)
+{
+    bool removed =
+        test_db_sqlite_eir_clear_pei(TEST_EIR_PEI) == OGS_OK &&
+        test_db_sqlite_eir_clear_pei(TEST_EIR_IMEI) == OGS_OK &&
+        test_db_sqlite_eir_clear_pei(COMMON_FIXTURE_PEI) == OGS_OK;
+    if (!removed)
+        ABTS_FAIL(tc, "Cannot clear SQLite EIR test fixtures");
+    return removed;
+}
+
+static bool fixture_write(abts_case *tc, fixture_t *fixture,
+        const char *json, const bson_t *opts, int expected_error)
+{
+    cJSON *root = cJSON_Parse(json);
+    const cJSON *pei_item, *supi_item, *status_item;
+    const char *pei_s = NULL, *supi_s = NULL, *status_s = NULL;
+    bool bypass = opts && test_bson_int(opts, "bypassDocumentValidation", 0);
+    bool schema_valid = false;
+    bool inserted = false;
+    int actual_error = 0;
+
+    if (!root) {
+        ABTS_FAIL(tc, "Invalid EIR fixture JSON");
+        return false;
+    }
+    pei_item = cJSON_GetObjectItemCaseSensitive(root, "pei");
+    supi_item = cJSON_GetObjectItemCaseSensitive(root, "supi");
+    status_item = cJSON_GetObjectItemCaseSensitive(root, "status");
+
+    if (cJSON_IsString(pei_item) && pei_item->valuestring &&
+            (!supi_item || cJSON_IsNull(supi_item) ||
+             (cJSON_IsString(supi_item) && supi_item->valuestring)) &&
+            cJSON_IsString(status_item) && status_item->valuestring &&
+            (!strcmp(status_item->valuestring, "WHITELISTED") ||
+             !strcmp(status_item->valuestring, "BLACKLISTED") ||
+             !strcmp(status_item->valuestring, "GREYLISTED"))) {
+        schema_valid = true;
+    }
+
+    if (!schema_valid && !bypass) {
+        actual_error = EIR_DOCUMENT_VALIDATION_FAILURE;
+    } else {
+        if (cJSON_IsString(pei_item) && pei_item->valuestring)
+            pei_s = pei_item->valuestring;
+        else if (cJSON_IsArray(pei_item) && pei_item->child &&
+                 cJSON_IsString(pei_item->child))
+            pei_s = pei_item->child->valuestring;
+        else
+            pei_s = TEST_EIR_PEI;
+
+        if (supi_item && cJSON_IsString(supi_item))
+            supi_s = supi_item->valuestring;
+        else if (supi_item && cJSON_IsArray(supi_item) && supi_item->child &&
+                 cJSON_IsString(supi_item->child))
+            supi_s = supi_item->child->valuestring;
+
+        if (schema_valid && cJSON_IsString(status_item))
+            status_s = status_item->valuestring;
+        else if (bypass && cJSON_IsString(pei_item) &&
+                 (!supi_item || cJSON_IsNull(supi_item) ||
+                  cJSON_IsString(supi_item)) &&
+                 cJSON_IsString(status_item))
+            status_s = status_item->valuestring;
+        else
+            status_s = "__CORRUPT__";
+
+        if (test_db_sqlite_eir_set(pei_s, supi_s, status_s, false) == OGS_OK) {
+            unsigned int idx = fixture->count;
+            ogs_assert(idx < OGS_ARRAY_SIZE(fixture->pei));
+            fixture->pei[idx] = ogs_strdup(pei_s);
+            fixture->supi[idx] = supi_s ? ogs_strdup(supi_s) : NULL;
+            fixture->count++;
+            inserted = true;
+        } else {
+            actual_error = EIR_DUPLICATE_KEY;
+        }
+    }
+
+    cJSON_Delete(root);
+    if (!inserted && !expected_error) {
+        ABTS_FAIL(tc, "Failed to insert SQLite EIR fixture");
+    } else {
+        ABTS_INT_EQUAL(tc, expected_error, actual_error);
+    }
+    return !tc->failed;
+}
+
+static bool fixture_insert(abts_case *tc, fixture_t *fixture,
+        const char *json, const bson_t *opts)
+{
+    return fixture_write(tc, fixture, json, opts, 0);
+}
+
+static void fixture_end(abts_case *tc, fixture_t *fixture)
+{
+    while (fixture->count) {
+        unsigned int idx = --fixture->count;
+        if (test_db_sqlite_eir_remove(
+                    fixture->pei[idx], fixture->supi[idx]) != OGS_OK)
+            ABTS_FAIL(tc, "Cannot remove SQLite EIR fixture");
+        ogs_free(fixture->pei[idx]);
+        if (fixture->supi[idx])
+            ogs_free(fixture->supi[idx]);
+    }
+}
+#endif
 
 static void recover_interrupted_fixture(abts_case *tc, void *data)
 {
@@ -332,11 +452,6 @@ static void invalid_pair_does_not_fall_back(abts_case *tc, void *data)
 cleanup:
     fixture_end(tc, &fixture);
 }
-
-enum {
-    EIR_DUPLICATE_KEY = 11000,
-    EIR_DOCUMENT_VALIDATION_FAILURE = 121
-};
 
 typedef struct write_case_s {
     const char *documents[2];
@@ -488,6 +603,7 @@ cleanup:
 
 static void common_fixture_ownership(abts_case *tc, void *data)
 {
+#ifdef OGS_HAVE_MONGODB
     test_ue_t *ue = common_fixture_ue(4);
     bson_oid_t foreign_id;
     bson_error_t error;
@@ -542,6 +658,18 @@ cleanup:
     bson_destroy(query);
     ogs_free(owned_id);
     test_ue_remove(ue);
+#else
+    test_ue_t *ue = common_fixture_ue(4);
+
+    (void)data;
+    ABTS_INT_EQUAL(tc, OGS_OK,
+            test_db_sqlite_eir_set(COMMON_FIXTURE_PEI, ue->supi, "BLACKLISTED", true));
+    ABTS_INT_EQUAL(tc, OGS_OK, test_db_insert_ue(ue, test_db_new_simple(ue)));
+    common_fixture_status(tc, ue, OGS_DBI_EIR_STATUS_WHITELISTED);
+    ABTS_INT_EQUAL(tc, OGS_OK, test_db_remove_ue(ue));
+    common_fixture_status(tc, ue, OGS_DBI_EIR_STATUS_UNKNOWN);
+    test_ue_remove(ue);
+#endif
 }
 
 abts_suite *test_eir_dbi(abts_suite *suite)

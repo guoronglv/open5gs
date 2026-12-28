@@ -148,14 +148,18 @@ static bool same_apn_name(const char *a, const char *b)
     return ogs_strcasecmp(a, b) == 0;
 }
 
-static const char *find_subnet_dnn_v4(uint32_t dst_addr_net)
+static const char *find_subnet_dnn_v4(uint32_t dst_addr_net, bool *out_is_gw)
 {
     ogs_pfcp_subnet_t *subnet = NULL;
+    if (out_is_gw)
+        *out_is_gw = false;
     ogs_list_for_each(&ogs_pfcp_self()->subnet_list, subnet) {
         if (subnet->family == AF_INET && subnet->dnn[0]) {
-            /* Do not block packets addressed to the UPF gateway IP itself */
-            if (dst_addr_net == subnet->gw.sub[0])
-                continue;
+            if (dst_addr_net == subnet->gw.sub[0]) {
+                if (out_is_gw)
+                    *out_is_gw = true;
+                return subnet->dnn;
+            }
             if ((dst_addr_net & subnet->sub.mask[0]) == subnet->sub.sub[0])
                 return subnet->dnn;
         }
@@ -163,13 +167,18 @@ static const char *find_subnet_dnn_v4(uint32_t dst_addr_net)
     return NULL;
 }
 
-static const char *find_subnet_dnn_v6(const uint32_t dst6[4])
+static const char *find_subnet_dnn_v6(const uint32_t dst6[4], bool *out_is_gw)
 {
     ogs_pfcp_subnet_t *subnet = NULL;
+    if (out_is_gw)
+        *out_is_gw = false;
     ogs_list_for_each(&ogs_pfcp_self()->subnet_list, subnet) {
         if (subnet->family == AF_INET6 && subnet->dnn[0]) {
-            if (memcmp(dst6, subnet->gw.sub, 16) == 0)
-                continue;
+            if (memcmp(dst6, subnet->gw.sub, 16) == 0) {
+                if (out_is_gw)
+                    *out_is_gw = true;
+                return subnet->dnn;
+            }
             if ((dst6[0] & subnet->sub.mask[0]) == subnet->sub.sub[0] &&
                 (dst6[1] & subnet->sub.mask[1]) == subnet->sub.sub[1] &&
                 (dst6[2] & subnet->sub.mask[2]) == subnet->sub.sub[2] &&
@@ -190,6 +199,7 @@ bool upf_ntn_should_drop_ul_isolation(
     uint8_t ip_v;
     upf_sess_t *dst_sess = NULL;
     const char *dst_apn = NULL;
+    bool dst_is_subnet_gw = false;
 
     if (out_same_apn_dst_sess)
         *out_same_apn_dst_sess = NULL;
@@ -204,7 +214,7 @@ bool upf_ntn_should_drop_ul_isolation(
         if (dst_sess)
             dst_apn = dst_sess->apn_dnn;
         else
-            dst_apn = find_subnet_dnn_v4(dst_v4);
+            dst_apn = find_subnet_dnn_v4(dst_v4, &dst_is_subnet_gw);
     } else if (ip_v == 6 && ip_len >= 40) {
         uint32_t dst6[4];
         memcpy(dst6, ip_pkt + 24, 16);
@@ -212,7 +222,7 @@ bool upf_ntn_should_drop_ul_isolation(
         if (dst_sess)
             dst_apn = dst_sess->apn_dnn;
         else
-            dst_apn = find_subnet_dnn_v6(dst6);
+            dst_apn = find_subnet_dnn_v6(dst6, &dst_is_subnet_gw);
     } else {
         return false;
     }
@@ -220,7 +230,12 @@ bool upf_ntn_should_drop_ul_isolation(
     if (dst_sess == src_sess)
         return false;
 
-    /* 1. Inter-APN Isolation: block cross-APN UE/subnet packets */
+    /* Allow packets to the UE's own APN gateway IP, even on isolated APNs */
+    if (!dst_sess && dst_apn && dst_is_subnet_gw &&
+        same_apn_name(src_sess->apn_dnn, dst_apn))
+        return false;
+
+    /* 1. Inter-APN Isolation: block cross-APN UE/subnet/gateway packets */
     if (cfg->inter_apn_isolation && dst_apn &&
         !same_apn_name(src_sess->apn_dnn, dst_apn)) {
         g_upf_ntn_counters.apn_isolation_dropped++;
@@ -228,12 +243,13 @@ bool upf_ntn_should_drop_ul_isolation(
     }
 
     /* 2. Intra-APN UE-to-UE Isolation */
-    if (dst_sess && same_apn_name(src_sess->apn_dnn, dst_sess->apn_dnn)) {
-        if (upf_ntn_apn_isolates_ues(cfg, src_sess->apn_dnn)) {
+    if (dst_apn && same_apn_name(src_sess->apn_dnn, dst_apn)) {
+        if (upf_ntn_apn_isolates_ues(cfg, src_sess->apn_dnn) &&
+            !dst_is_subnet_gw) {
             g_upf_ntn_counters.apn_isolation_dropped++;
             return true;
         }
-        if (out_same_apn_dst_sess)
+        if (dst_sess && out_same_apn_dst_sess)
             *out_same_apn_dst_sess = dst_sess;
     }
 

@@ -19,6 +19,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -d "${ROOT_DIR}/lib" ]]; then
+    export LD_LIBRARY_PATH="${ROOT_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 RUN_DIR="${RUN_DIR:-${ROOT_DIR}/run}"
 PIDFILE="${RUN_DIR}/ntn.pid"
 MESON_OPTS=(-Dmongodb=disabled -Dsqlite=enabled)
@@ -67,7 +70,7 @@ cmd_build() {
     done
     need meson; need ninja
     local bdir; bdir="$(build_dir_for "${arch}")"
-    [[ ${clean} -eq 1 ]] && rm -rf "${bdir}"
+    if [[ ${clean} -eq 1 ]]; then rm -rf "${bdir}"; fi
 
     cd "${ROOT_DIR}"
     if [[ ! -f "${bdir}/build.ninja" ]]; then
@@ -97,8 +100,39 @@ cmd_test() {
     local bdir; bdir="$(build_dir_for native)"
     [[ -f "${bdir}/build.ninja" ]] || die "not built yet: scripts/ntn.sh build"
     ninja -C "${bdir}"
-    log "C unit / protocol suites"
-    meson test -C "${bdir}" --print-errorlogs
+    local created_tuns=()
+    cleanup_test_tuns() {
+        local d
+        for d in "${created_tuns[@]}"; do
+            ip link del "${d}" 2>/dev/null || true
+        done
+    }
+    if [[ "$(uname -s)" == "Linux" && $EUID -eq 0 ]]; then
+        local spec dev v4 v6
+        for spec in \
+            "ogstun|10.45.0.1/16|2001:db8:cafe::1/48" \
+            "ogstun2|10.46.0.1/16|2001:db8:babe::1/48" \
+            "ogstun3|10.47.0.1/16|2001:db8:face::1/48"; do
+            IFS='|' read -r dev v4 v6 <<< "${spec}"
+            if ! ip link show dev "${dev}" >/dev/null 2>&1; then
+                ip tuntap add name "${dev}" mode tun
+                created_tuns+=("${dev}")
+            fi
+            sysctl -q -w "net.ipv6.conf.${dev}.disable_ipv6=0" >/dev/null 2>&1 || true
+            ip addr replace "${v4}" dev "${dev}"
+            ip addr replace "${v6}" dev "${dev}"
+            ip link set "${dev}" up
+        done
+        trap cleanup_test_tuns RETURN
+    fi
+    log "C unit / protocol / SQLite integration suites"
+    if [[ "$(uname -s)" == "Linux" ]] && ip link show dev ogstun >/dev/null 2>&1 && \
+       ip link show dev ogstun2 >/dev/null 2>&1 && ip link show dev ogstun3 >/dev/null 2>&1; then
+        meson test -C "${bdir}" --print-errorlogs
+    else
+        log "note: ogstun/ogstun2/ogstun3 absent (run as root for multi-NF integration suites); running unit + ntn suites"
+        meson test -C "${bdir}" --suite unit --suite ntn --print-errorlogs
+    fi
     log "Web NMS suite"
     (cd "${ROOT_DIR}/web" && python3 -m unittest discover -s . -p 'test_*.py')
     log "all tests passed"
@@ -165,11 +199,18 @@ cmd_start() {
 cmd_stop() {
     if [[ ! -f "${PIDFILE}" ]]; then log "not running"; return 0; fi
     local pid; pid="$(cat "${PIDFILE}")"
-    if kill -0 "${pid}" 2>/dev/null; then
+    if kill -0 "${pid}" 2>/dev/null || kill -0 -- "-${pid}" 2>/dev/null; then
         kill -TERM "${pid}" 2>/dev/null || true
         kill -TERM -- "-${pid}" 2>/dev/null || true
-        for _ in $(seq 1 20); do kill -0 "${pid}" 2>/dev/null || break; sleep 0.25; done
-        kill -KILL -- "-${pid}" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            if ! kill -0 "${pid}" 2>/dev/null && ! kill -0 -- "-${pid}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.25
+        done
+        if kill -0 "${pid}" 2>/dev/null || kill -0 -- "-${pid}" 2>/dev/null; then
+            kill -KILL -- "-${pid}" 2>/dev/null || true
+        fi
     fi
     rm -f "${PIDFILE}" "${RUN_DIR}/ntn.profile"
     log "stopped"
@@ -177,7 +218,9 @@ cmd_stop() {
 
 cmd_status() {
     local profile=""
-    [[ -f "${RUN_DIR}/ntn.profile" ]] && profile="$(cat "${RUN_DIR}/ntn.profile")"
+    if [[ -f "${RUN_DIR}/ntn.profile" ]]; then
+        profile="$(cat "${RUN_DIR}/ntn.profile")"
+    fi
     if [[ -f "${PIDFILE}" ]] && kill -0 "$(cat "${PIDFILE}")" 2>/dev/null; then
         log "launcher running (pid $(cat "${PIDFILE}")${profile:+, profile=${profile}})"
     else
@@ -201,14 +244,16 @@ cmd_logs() {
 
 cmd_dist() {
     local arch=native
-    [[ "${1:-}" == "--arch" ]] && arch="${2:-native}"
+    if [[ "${1:-}" == "--arch" ]]; then arch="${2:-native}"; fi
     local bdir; bdir="$(build_dir_for "${arch}")"
     [[ -f "${bdir}/build.ninja" ]] || die "not built yet: scripts/ntn.sh build"
     local stage="${ROOT_DIR}/dist/open5gs-ntn-${arch}"
     rm -rf "${stage}"; mkdir -p "${stage}/bin" "${stage}/lib"
     local nf
     for nf in nrf scp udr udm ausf pcf nssf bsf hss pcrf sgwc sgwu upf smf mme amf; do
-        [[ -x "${bdir}/src/${nf}/open5gs-${nf}d" ]] && cp "${bdir}/src/${nf}/open5gs-${nf}d" "${stage}/bin/"
+        if [[ -x "${bdir}/src/${nf}/open5gs-${nf}d" ]]; then
+            cp "${bdir}/src/${nf}/open5gs-${nf}d" "${stage}/bin/"
+        fi
     done
     find "${bdir}" -name '*.so*' \( -path '*/lib/*' -o -path '*/subprojects/*' \) -type f -exec cp -a {} "${stage}/lib/" \; 2>/dev/null || true
     find "${bdir}" -name 'dict_*.fdx' -type f -exec cp -a {} "${stage}/lib/" \; 2>/dev/null || true
@@ -218,7 +263,13 @@ cmd_dist() {
     cp "${ROOT_DIR}"/scripts/start-spaceborne.sh \
        "${ROOT_DIR}"/scripts/ntn.sh "${ROOT_DIR}"/scripts/render_config.py "${stage}/scripts/"
     cp "${ROOT_DIR}"/web/*.py "${ROOT_DIR}"/web/*.html "${ROOT_DIR}"/web/*.js "${ROOT_DIR}"/web/*.css "${stage}/web/" 2>/dev/null || true
-    [[ -d "${ROOT_DIR}/web/assets" ]] && cp -r "${ROOT_DIR}/web/assets" "${stage}/web/assets"
+    rm -f "${stage}"/web/test_*.py
+    if [[ -f "${ROOT_DIR}/web/satellite.png" ]]; then
+        cp "${ROOT_DIR}/web/satellite.png" "${stage}/web/"
+    fi
+    if [[ -d "${ROOT_DIR}/web/assets" ]]; then
+        cp -r "${ROOT_DIR}/web/assets" "${stage}/web/assets"
+    fi
     # runtime layout expected by the launcher: <root>/build/src/<nf>/open5gs-<nf>d
     local n
     for n in "${stage}"/bin/open5gs-*d; do

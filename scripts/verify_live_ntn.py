@@ -334,8 +334,9 @@ def main():
         nms_env = os.environ.copy()
         nms_env["EPC_WEB_SNAPSHOT"] = tsv_path
         nms_env["EPC_ADMIN_URL"] = "http://127.0.0.1:9091"
-        nms_env["AMF_ADMIN_URL"] = "http://127.0.0.1:9092"
-        nms_env["AMF_WEB_SNAPSHOT"] = os.path.join(VERIFY_DIR, "status-amf.tsv")
+        if PROFILE != "4g":
+            nms_env["AMF_ADMIN_URL"] = "http://127.0.0.1:9092"
+            nms_env["AMF_WEB_SNAPSHOT"] = os.path.join(VERIFY_DIR, "status-amf.tsv")
         nms_env["NTN_TEMPLATE"] = tpl_yaml
         nms_env["NTN_ROOT"] = ROOT
         nms_log_file = open(os.path.join(VERIFY_DIR, "web_nms.log"), "w")
@@ -362,7 +363,7 @@ def main():
                     with open(ep, "r", errors="replace") as ef:
                         tail += "\n--- %s ---\n" % extra_log + "".join(ef.readlines()[-40:])
             raise RuntimeError("Daemons exited prematurely: %s%s" % (dead, tail))
-        print("[4/9] All 16 Open5GS-NTN daemons + Kamailio Lite IMS + Web NMS running live (0 crashes)!")
+        print("[4/9] All %d Open5GS-NTN daemons + Kamailio Lite IMS + Web NMS running live (0 crashes)!" % len(daemons))
 
         # 4. Verify SQLite 17-column migration + sms_history table
         conn = sqlite3.connect(dst_db)
@@ -378,8 +379,9 @@ def main():
         # 5. Verify Diameter S6a/Gx/Cx/Rx, PFCP N4/Sxa, 5G SBI, Admin API (:9091) & status.tsv
         st_code, mme_status = http_json("http://127.0.0.1:9091/healthz")
         assert st_code == 200 and mme_status.get("ok") is True
-        amf_code, amf_status = http_json("http://127.0.0.1:9092/healthz")
-        assert amf_code == 200 and amf_status.get("ok") is True
+        if PROFILE != "4g":
+            amf_code, amf_status = http_json("http://127.0.0.1:9092/healthz")
+            assert amf_code == 200 and amf_status.get("ok") is True
         time.sleep(1.5)
         assert os.path.exists(tsv_path)
         with open(log_path, "r", errors="replace") as lf:

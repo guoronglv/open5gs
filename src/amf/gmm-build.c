@@ -62,7 +62,8 @@ ogs_pkbuf_t *gmm_build_registration_accept(amf_ue_t *amf_ue)
     /* Registration Result */
     registration_result->length = 1;
     registration_result->value = amf_ue->nas.access_type;
-    registration_result->sms_over_nas_transport_allowed = 1;
+    registration_result->sms_over_nas_transport_allowed =
+        amf_self()->ntn.sms_enable ? 1 : 0;
 
     /* Set GUTI */
     if (amf_ue->next.m_tmsi) {

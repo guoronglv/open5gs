@@ -17,6 +17,7 @@
 #include "amf-ntn-admin.h"
 #include "nas-path.h"
 #include "ngap-path.h"
+#include "sbi-path.h"
 #include "ogs-dbi.h"
 #include "ogs-ciot.h"
 
@@ -32,6 +33,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -125,6 +127,11 @@ static size_t json_escape(const char *src, char *dst, size_t dst_cap)
                 break;
             dst[w++] = '\\';
             dst[w++] = 'r';
+        } else if (*p == '\t') {
+            if (w + 3 >= dst_cap)
+                break;
+            dst[w++] = '\\';
+            dst[w++] = 't';
         } else if (*p >= 32) {
             dst[w++] = (char)*p;
         }
@@ -159,28 +166,59 @@ static amf_ue_t *find_ue_by_imsi(const char *imsi)
     return amf_ue_find_by_supi((char *)imsi);
 }
 
+static const char *rat_type_to_mode_str(OpenAPI_rat_type_e rat)
+{
+    switch (rat) {
+    case OpenAPI_rat_type_NR_LEO:
+        return "NR_LEO";
+    case OpenAPI_rat_type_NR_MEO:
+        return "NR_MEO";
+    case OpenAPI_rat_type_NR_GEO:
+        return "NR_GEO";
+    case OpenAPI_rat_type_NR_OTHER_SAT:
+        return "NR_OTHER_SAT";
+    default:
+        return "NR";
+    }
+}
+
+static bool amf_ue_is_deregistered(const amf_ue_t *amf_ue)
+{
+    if (!amf_ue)
+        return true;
+    return OGS_FSM_CHECK(&amf_ue->sm, gmm_state_de_registered) ||
+           OGS_FSM_CHECK(&amf_ue->sm, gmm_state_ue_context_will_remove);
+}
+
 static void write_status_tsv_snapshot(void)
 {
     const char *tsv_path = amf_self()->ntn.snapshot_tsv_path;
-    char tmp_path[300];
+    char tmp_path[320];
     FILE *fp;
     uint64_t epoch_ms;
     amf_gnb_t *gnb = NULL;
     amf_ue_t *amf_ue = NULL;
     uint32_t active_ues = 0, ims_ues = 0, internet_ues = 0;
     uint32_t free_default;
+    long pid = 0;
+    int sn;
 
     if (!tsv_path || !tsv_path[0])
         return;
 
+#if !defined(_WIN32)
+    pid = (long)getpid();
+#endif
     ensure_parent_dir_mode(tsv_path);
-    ogs_snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tsv_path);
+    sn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", tsv_path, pid);
+    if (sn < 0 || (size_t)sn >= sizeof(tmp_path))
+        return;
     fp = fopen(tmp_path, "wb");
     if (!fp)
         return;
 
     ogs_list_for_each(&amf_self()->amf_ue_list, amf_ue) {
-        if (imsi_from_supi(amf_ue->supi))
+        if (!amf_ue_is_deregistered(amf_ue) && imsi_from_supi(amf_ue->supi))
             active_ues++;
     }
     free_default = (32768u > active_ues) ? (32768u - active_ues) : 0u;
@@ -224,20 +262,22 @@ static void write_status_tsv_snapshot(void)
     ogs_list_for_each(&amf_self()->amf_ue_list, amf_ue) {
         const char *imsi = imsi_from_supi(amf_ue->supi);
         const char *state_str;
-        const char *mode_str = "NR";
+        const char *mode_str;
         const char *dnn_str = "internet";
         char gnb_str[24] = "";
         amf_sess_t *sess = NULL;
         ran_ue_t *ran_ue;
         amf_gnb_t *serving = NULL;
 
-        if (!imsi)
+        if (!imsi || amf_ue_is_deregistered(amf_ue))
             continue;
 
         if (CM_CONNECTED(amf_ue))
             state_str = "Connected";
         else
             state_str = "Idle";
+
+        mode_str = rat_type_to_mode_str(amf_ue_rat_type(amf_ue));
 
         ogs_list_for_each(&amf_ue->sess_list, sess) {
             if (sess && sess->dnn && sess->dnn[0]) {
@@ -247,7 +287,6 @@ static void write_status_tsv_snapshot(void)
         }
         if (ogs_strcasecmp(dnn_str, "ims") == 0) {
             ims_ues++;
-            mode_str = "VoNR";
         } else {
             internet_ues++;
         }
@@ -276,11 +315,35 @@ static void write_status_tsv_snapshot(void)
     fprintf(fp, "A\t3\tiot\t10.47.0.0/16\t10.47.0.1\t1\t65533\t65533\t0\t2001:db8:cb00::/64\n");
 
     fflush(fp);
-#if !defined(_WIN32)
-    (void)fsync(fileno(fp));
-#endif
     fclose(fp);
     (void)rename(tmp_path, tsv_path);
+}
+
+static bool has_matching_gnb_for_tai(const ogs_5gs_tai_t *nr_tai)
+{
+    amf_gnb_t *gnb = NULL;
+
+    if (!nr_tai)
+        return false;
+
+    ogs_list_for_each(&amf_self()->gnb_list, gnb) {
+        int i, j;
+
+        if (!gnb->setup_complete || !gnb->sctp.sock ||
+            gnb->sctp.sock->fd == INVALID_SOCKET)
+            continue;
+
+        for (i = 0; i < gnb->num_of_supported_ta_list; i++) {
+            if (gnb->supported_ta_list[i].tac.v != nr_tai->tac.v)
+                continue;
+            for (j = 0; j < gnb->supported_ta_list[i].num_of_bplmn_list; j++) {
+                if (memcmp(&gnb->supported_ta_list[i].bplmn_list[j].plmn_id,
+                           &nr_tai->plmn_id, OGS_PLMN_ID_LEN) == 0)
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 
 static int handle_admin_ue_control(
@@ -302,7 +365,7 @@ static int handle_admin_ue_control(
     }
 
     amf_ue = find_ue_by_imsi(imsi);
-    if (!amf_ue) {
+    if (!amf_ue || amf_ue_is_deregistered(amf_ue)) {
         if (strcmp(action, "disable_and_detach") == 0) {
             snprintf(json_out, json_cap, "{\"ok\":true}");
             return 200;
@@ -317,10 +380,16 @@ static int handle_admin_ue_control(
                     "{\"ok\":false,\"error\":\"ue_already_connected\"}");
             return 200;
         }
-        if (ngap_send_paging(amf_ue) != OGS_OK) {
+        if (!AMF_UE_HAVE_PAGING_PARAMETERS(amf_ue)) {
             snprintf(json_out, json_cap,
-                    "{\"ok\":false,\"error\":\"no_matching_enb_for_tai\"}");
-            return 200;
+                    "{\"ok\":false,\"error\":\"missing_paging_parameters\"}");
+            return 409;
+        }
+        if (!has_matching_gnb_for_tai(&amf_ue->nr_tai) ||
+            ngap_send_paging(amf_ue) != OGS_OK) {
+            snprintf(json_out, json_cap,
+                    "{\"ok\":false,\"error\":\"no_matching_gnb_for_tai\"}");
+            return 409;
         }
         snprintf(json_out, json_cap, "{\"ok\":true}");
         return 200;
@@ -328,14 +397,25 @@ static int handle_admin_ue_control(
 
     if (strcmp(action, "release_s1") == 0 ||
         strcmp(action, "release_ng") == 0) {
-        if (CM_IDLE(amf_ue)) {
+        int xact_count;
+
+        ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+        if (CM_IDLE(amf_ue) || !ran_ue || !RAN_UE_IS_SERVING(amf_ue, ran_ue)) {
             snprintf(json_out, json_cap,
                     "{\"ok\":false,\"error\":\"ue_already_idle\"}");
             return 200;
         }
-        ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
-        if (ran_ue) {
-            ngap_send_ran_ue_context_release_command(
+
+        xact_count = amf_sess_xact_count(amf_ue);
+        ran_ue->deactivation.group = NGAP_Cause_PR_nas;
+        ran_ue->deactivation.cause = NGAP_CauseNas_normal_release;
+
+        amf_sbi_send_deactivate_all_sessions(
+                ran_ue, amf_ue, AMF_UPDATE_SM_CONTEXT_DEACTIVATED,
+                NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release);
+
+        if (amf_sess_xact_count(amf_ue) == xact_count) {
+            (void)ngap_send_ran_ue_context_release_command(
                     ran_ue, NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release,
                     NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK, 0);
         }
@@ -345,17 +425,55 @@ static int handle_admin_ue_control(
 
     if (strcmp(action, "detach") == 0 ||
         strcmp(action, "disable_and_detach") == 0) {
+        int xact_count, r = OGS_DONE;
+        bool has_pending_sbi;
+        amf_nsmf_pdusession_sm_context_param_t param;
+        const int state = AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED;
+
         g_admin_force_detaches++;
         ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
-        if (ran_ue && CM_CONNECTED(amf_ue)) {
+        if (ran_ue && RAN_UE_IS_SERVING(amf_ue, ran_ue) &&
+            SECURITY_CONTEXT_IS_VALID(amf_ue) &&
+            amf_ue->integrity_verified) {
             (void)nas_5gs_send_de_registration_request(
                     amf_ue,
                     OpenAPI_deregistration_reason_SUBSCRIPTION_WITHDRAWN,
                     OGS_5GMM_CAUSE_5GS_SERVICES_NOT_ALLOWED);
-            ngap_send_ran_ue_context_release_command(
-                    ran_ue, NGAP_Cause_PR_nas, NGAP_CauseNas_deregister,
-                    NGAP_UE_CTX_REL_UE_CONTEXT_REMOVE, 0);
+            CLEAR_AMF_UE_TIMER(amf_ue->t3522);
+        }
+
+        if (!OGS_FSM_CHECK(&amf_ue->sm, gmm_state_de_registered))
+            OGS_FSM_TRAN(&amf_ue->sm, &gmm_state_de_registered);
+
+        xact_count = amf_sess_xact_count(amf_ue);
+        memset(&param, 0, sizeof(param));
+        param.cause = OpenAPI_cause_REL_DUE_TO_UNSPECIFIED_REASON;
+        param.ngApCause.group = NGAP_Cause_PR_nas;
+        param.ngApCause.value = NGAP_CauseNas_deregister;
+        param.ue_location = true;
+        param.ue_timezone = true;
+
+        (void)amf_sbi_send_release_all_sessions(NULL, amf_ue, state, &param);
+        if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
+            amf_sess_xact_count(amf_ue) == xact_count) {
+            r = amf_sbi_send_de_registration_cleanup(amf_ue, state);
         } else {
+            r = OGS_OK;
+        }
+
+        has_pending_sbi = (r == OGS_OK) ||
+            AMF_SESSION_RELEASE_PENDING(amf_ue) ||
+            (amf_sess_xact_count(amf_ue) > 0) ||
+            (ogs_list_count(&amf_ue->sbi.xact_list) > 0);
+
+        if (ran_ue && !ran_ue->ue_ctx_rel_command_sent) {
+            (void)ngap_send_ran_ue_context_release_command(
+                    ran_ue, NGAP_Cause_PR_nas, NGAP_CauseNas_deregister,
+                    has_pending_sbi ?
+                        NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK :
+                        NGAP_UE_CTX_REL_UE_CONTEXT_REMOVE,
+                    0);
+        } else if (!has_pending_sbi) {
             amf_ue_remove(amf_ue);
         }
         snprintf(json_out, json_cap, "{\"ok\":true}");
@@ -367,28 +485,172 @@ static int handle_admin_ue_control(
 }
 
 #if !defined(_WIN32)
+#ifdef MSG_NOSIGNAL
+#define ADMIN_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define ADMIN_SEND_FLAGS 0
+#endif
+
+static bool send_all_http(int cfd, const char *buf, size_t len)
+{
+    size_t off = 0;
+
+    while (off < len) {
+        ssize_t s = send(cfd, buf + off, len - off, ADMIN_SEND_FLAGS);
+        if (s < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (s == 0)
+            return false;
+        off += (size_t)s;
+    }
+    return true;
+}
+
+static bool extract_http_header(
+        const char *req, size_t hdr_end_off, const char *name,
+        char *out, size_t out_cap)
+{
+    size_t name_len = strlen(name);
+    const char *line = req;
+    const char *end = req + hdr_end_off;
+
+    if (!out || out_cap == 0)
+        return false;
+    out[0] = '\0';
+
+    while (line < end) {
+        const char *eol = strstr(line, "\r\n");
+        size_t llen = (eol && eol < end) ?
+            (size_t)(eol - line) : (size_t)(end - line);
+
+        if (llen > name_len &&
+            ogs_strncasecmp(line, name, name_len) == 0 &&
+            line[name_len] == ':') {
+            const char *v = line + name_len + 1;
+            const char *vend = line + llen;
+            size_t vlen;
+
+            while (v < vend && (*v == ' ' || *v == '\t'))
+                v++;
+            while (vend > v &&
+                   (vend[-1] == ' ' || vend[-1] == '\t' || vend[-1] == '\r'))
+                vend--;
+            vlen = (size_t)(vend - v);
+            if (vlen >= out_cap)
+                vlen = out_cap - 1;
+            if (vlen > 0)
+                memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        if (!eol || eol >= end)
+            break;
+        line = eol + 2;
+    }
+    return false;
+}
+
+static size_t parse_http_content_length(const char *req, size_t hdr_end_off)
+{
+    char val[32];
+
+    if (!extract_http_header(req, hdr_end_off,
+                "Content-Length", val, sizeof(val)))
+        return 0;
+    return (size_t)strtoul(val, NULL, 10);
+}
+
+static bool admin_token_matches(const char *expected, const char *got)
+{
+    size_t elen = strlen(expected);
+    size_t glen = strlen(got);
+    size_t i;
+    unsigned char diff = (elen == glen) ? 0u : 1u;
+
+    for (i = 0; i < elen; i++) {
+        unsigned char g = (i < glen) ? (unsigned char)got[i] : 0u;
+        diff |= (unsigned char)expected[i] ^ g;
+    }
+    return diff == 0u;
+}
+
+static const char *http_status_reason(int status)
+{
+    switch (status) {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 404: return "Not Found";
+    case 409: return "Conflict";
+    default:  return "Error";
+    }
+}
+
 static void handle_admin_http_client(int cfd)
 {
     char req[4096];
     char body_buf[8192];
     char resp_hdr[512];
-    ssize_t n;
+    size_t req_len = 0, hdr_end_off = 0, content_len = 0;
+    bool have_hdr = false;
     char method[16] = {0}, path[128] = {0};
     const char *json_body;
+    const char *expected_tok;
     int status = 200;
     const char *ctype = "application/json; charset=utf-8";
 
-    n = recv(cfd, req, sizeof(req) - 1, 0);
-    if (n <= 0)
+    while (req_len < sizeof(req) - 1) {
+        ssize_t n = recv(cfd, req + req_len, sizeof(req) - 1 - req_len, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        req_len += (size_t)n;
+        req[req_len] = '\0';
+
+        if (!have_hdr) {
+            char *sep = strstr(req, "\r\n\r\n");
+            if (sep) {
+                have_hdr = true;
+                hdr_end_off = (size_t)(sep - req) + 4u;
+                content_len = parse_http_content_length(req, hdr_end_off);
+                if (content_len > sizeof(req) - 1 - hdr_end_off)
+                    content_len = sizeof(req) - 1 - hdr_end_off;
+            }
+        }
+        if (have_hdr && req_len >= hdr_end_off + content_len)
+            break;
+    }
+
+    if (req_len == 0 || !have_hdr)
         return;
-    req[n] = '\0';
 
     if (sscanf(req, "%15s %127s", method, path) != 2)
         return;
 
-    json_body = strstr(req, "\r\n\r\n");
-    json_body = json_body ? (json_body + 4) : "";
+    json_body = req + hdr_end_off;
     body_buf[0] = '\0';
+
+    expected_tok = getenv("EPC_ADMIN_TOKEN");
+    if (expected_tok && expected_tok[0] != '\0' &&
+        (strncmp(path, "/api/admin/", 11) == 0 ||
+         strcmp(path, "/api/admin") == 0)) {
+        char got_tok[256] = {0};
+        if (!extract_http_header(req, hdr_end_off,
+                    "X-EPC-Admin-Token", got_tok, sizeof(got_tok)) ||
+            !admin_token_matches(expected_tok, got_tok)) {
+            status = 401;
+            snprintf(body_buf, sizeof(body_buf),
+                    "{\"ok\":false,\"error\":\"unauthorized\"}");
+            goto send_resp;
+        }
+    }
 
     if (strcmp(method, "GET") == 0 && strcmp(path, "/healthz") == 0) {
         snprintf(body_buf, sizeof(body_buf),
@@ -430,18 +692,24 @@ static void handle_admin_http_client(int cfd)
         ogs_sms_record_t recs[64];
         size_t cnt = ogs_sms_nas_list_recent(recs, 64);
         size_t pos = 0, i;
-        pos += (size_t)snprintf(body_buf + pos, sizeof(body_buf) - pos,
-                "{\"ok\":true,\"sms\":[");
-        for (i = 0; i < cnt && pos + 256 < sizeof(body_buf); i++) {
-            char esc_txt[512], esc_dst[64];
+        int sn;
+
+        sn = snprintf(body_buf, sizeof(body_buf), "{\"ok\":true,\"sms\":[");
+        if (sn > 0 && (size_t)sn < sizeof(body_buf) - 4)
+            pos = (size_t)sn;
+        for (i = 0; i < cnt; i++) {
+            char esc_txt[1024], esc_dst[128];
             char from_s[20], to_s[20];
+
+            if (pos + 4 >= sizeof(body_buf))
+                break;
             json_escape(recs[i].text, esc_txt, sizeof(esc_txt));
             json_escape(recs[i].dest, esc_dst, sizeof(esc_dst));
             ogs_snprintf(from_s, sizeof(from_s), "%015llu",
                     (unsigned long long)recs[i].from_imsi);
             ogs_snprintf(to_s, sizeof(to_s), "%015llu",
                     (unsigned long long)recs[i].to_imsi);
-            pos += (size_t)snprintf(body_buf + pos, sizeof(body_buf) - pos,
+            sn = snprintf(body_buf + pos, sizeof(body_buf) - pos,
                     "%s{\"id\":%llu,\"from\":\"%s\",\"to\":\"%s\","
                     "\"dest\":\"%s\",\"text\":\"%s\",\"state\":\"%s\","
                     "\"ts\":%llu}",
@@ -449,6 +717,11 @@ static void handle_admin_http_client(int cfd)
                     (unsigned long long)recs[i].id,
                     from_s, to_s, esc_dst, esc_txt, recs[i].state,
                     (unsigned long long)recs[i].ts);
+            if (sn < 0 || (size_t)sn >= sizeof(body_buf) - pos - 4) {
+                body_buf[pos] = '\0';
+                break;
+            }
+            pos += (size_t)sn;
         }
         snprintf(body_buf + pos, sizeof(body_buf) - pos, "]}");
     } else if (strcmp(method, "POST") == 0 &&
@@ -469,15 +742,16 @@ static void handle_admin_http_client(int cfd)
                 "{\"ok\":false,\"error\":\"not_found\"}");
     }
 
+send_resp:
     snprintf(resp_hdr, sizeof(resp_hdr),
             "HTTP/1.1 %d %s\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n",
-            status, (status == 200) ? "OK" : "Error",
+            status, http_status_reason(status),
             ctype, strlen(body_buf));
-    (void)send(cfd, resp_hdr, strlen(resp_hdr), 0);
-    (void)send(cfd, body_buf, strlen(body_buf), 0);
+    if (send_all_http(cfd, resp_hdr, strlen(resp_hdr)))
+        (void)send_all_http(cfd, body_buf, strlen(body_buf));
 }
 #endif
 
@@ -548,10 +822,15 @@ void amf_ntn_admin_poll(void)
         for (i = 0; i < 4; i++) {
             struct sockaddr_in cli;
             socklen_t clen = sizeof(cli);
+            struct timeval tv;
             int cfd = accept(g_admin_listen_fd,
                     (struct sockaddr *)&cli, &clen);
             if (cfd < 0)
                 break;
+            tv.tv_sec = 0;
+            tv.tv_usec = 50000; /* 50 ms socket timeout */
+            (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             handle_admin_http_client(cfd);
             close(cfd);
         }

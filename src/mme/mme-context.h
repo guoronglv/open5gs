@@ -893,6 +893,7 @@ struct mme_ue_s {
 #define MME_PAGING_TYPE_CS_CALL_SERVICE 5
 #define MME_PAGING_TYPE_SMS_SERVICE 6
 #define MME_PAGING_TYPE_DETACH_TO_UE 7
+#define MME_PAGING_TYPE_CIOT_CP_DATA 8
         int type;
         void *data;
         bool failed;
@@ -1122,6 +1123,10 @@ typedef struct mme_sess_s {
 #define MME_HAVE_SGW_S1U_PATH(__sESS) \
     ((__sESS) && (mme_bearer_first(__sESS)) && \
      ((mme_default_bearer_in_sess(__sESS)->sgw_s1u_teid)))
+#define MME_HAVE_SGW_DP_PATH(__sESS) \
+    ((__sESS) && mme_default_bearer_in_sess((__sESS)) && \
+     (mme_default_bearer_in_sess((__sESS))->sgw_s1u_teid || \
+      mme_default_bearer_in_sess((__sESS))->sgw_s11u_teid))
 #define CLEAR_SGW_S1U_PATH(__sESS) \
     do { \
         mme_bearer_t *__bEARER = NULL; \

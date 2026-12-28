@@ -812,6 +812,352 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn('sbi:', smf_block)
                 self.assertNotIn('127.0.0.200', smf_block)
 
+    def test_public_client_ip_rejection_and_auth_hardening(self):
+        # Unit checks on client_ip_allowed & host_allowed (including 0.0.0.0 / ::)
+        for bad_ip in ('8.8.8.8', '1.1.1.1', '0.0.0.0', '::', '::ffff:8.8.8.8',
+                       '::ffff:0.0.0.0', '2001:4860:4860::8888', ''):
+            self.assertFalse(server.client_ip_allowed(bad_ip), bad_ip)
+        for good_ip in ('127.0.0.1', '192.168.1.250', '10.45.0.2', '172.16.0.1',
+                        '::1', '::ffff:192.168.1.10', 'fd00:7372:7365:7063::1', 'fe80::1%eth0'):
+            self.assertTrue(server.client_ip_allowed(good_ip), good_ip)
+        self.assertFalse(server.host_allowed('0.0.0.0:5000'))
+        self.assertFalse(server.host_allowed('[::]:5000'))
+
+        # Live HTTP server simulating public client_address ('8.8.8.8', 54321) even with Host: localhost
+        fake_peer = ['8.8.8.8']
+
+        class SpoofedClientHandler(server.Handler):
+            def setup(self):
+                self.client_address = (fake_peer[0], 54321)
+                super().setup()
+
+            def log_message(self, *args):
+                pass
+
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), SpoofedClientHandler)
+        store = server.UserStore(demo=True)
+        with patch.multiple(server, create=True, db=self.db, monitor=server.Monitor(self.db),
+                            users=store, coreproc=server.CoreProcess(demo=True),
+                            sessions={}, attempts={}, lock=threading.Lock()):
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1) Public IP 8.8.8.8 must get 403 on BOTH GET / (static) and POST /api/login even with Host: localhost
+                for method, path, body in (
+                    ('GET', '/', None),
+                    ('GET', '/api/session', None),
+                    ('POST', '/api/login', json.dumps({'user': 'admin', 'password': 'admin'})),
+                ):
+                    conn = http.client.HTTPConnection(*httpd.server_address, timeout=3)
+                    try:
+                        hdrs = {'Host': 'localhost', 'X-EPC': '1', 'Content-Type': 'application/json'}
+                        conn.request(method, path, body, hdrs)
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 403, (method, path))
+                    finally:
+                        conn.close()
+
+                # 2) Per-IP login rate limit: 6 failures from 192.168.1.10 must NOT lock out 192.168.1.20
+                fake_peer[0] = '192.168.1.10'
+                for expected in (401, 401, 401, 401, 401, 401, 429):
+                    conn = http.client.HTTPConnection(*httpd.server_address, timeout=3)
+                    try:
+                        conn.request('POST', '/api/login',
+                                     json.dumps({'user': 'nosuchuser', 'password': 'bad'}),
+                                     {'Host': 'localhost', 'X-EPC': '1', 'Content-Type': 'application/json'})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, expected)
+                    finally:
+                        conn.close()
+
+                fake_peer[0] = '192.168.1.20'
+                conn = http.client.HTTPConnection(*httpd.server_address, timeout=3)
+                try:
+                    conn.request('POST', '/api/login',
+                                 json.dumps({'user': 'admin', 'password': 'admin'}),
+                                 {'Host': 'localhost', 'X-EPC': '1', 'Content-Type': 'application/json'})
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode('utf-8'))
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(data['must_change'])
+                finally:
+                    conn.close()
+
+                # 3) Missing /satellite.png returns 404 instead of unhandled FileNotFoundError
+                with patch.object(Path, 'is_file', autospec=True,
+                                  side_effect=lambda p: False if p.name == 'satellite.png' else os.path.isfile(str(p))):
+                    conn = http.client.HTTPConnection(*httpd.server_address, timeout=3)
+                    try:
+                        conn.request('GET', '/satellite.png', headers={'Host': 'localhost'})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 404)
+                    finally:
+                        conn.close()
+            finally:
+                httpd.shutdown()
+                thread.join()
+                httpd.server_close()
+
+    def test_pcc_arp_preservation_orphan_slices_and_targeted_sqn(self):
+        import sqlite3
+        import struct
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / 'epc.db'
+            # Simulate a pre-existing legacy subscriber_pcc_rules table WITHOUT arp_* columns
+            raw_conn = sqlite3.connect(str(db_path))
+            raw_conn.execute('''
+                CREATE TABLE subscriber_pcc_rules (
+                  imsi TEXT NOT NULL, sst INTEGER NOT NULL, sd TEXT NOT NULL DEFAULT '',
+                  dnn TEXT NOT NULL, rule_id TEXT NOT NULL, qci INTEGER NOT NULL DEFAULT 9,
+                  precedence INTEGER NOT NULL DEFAULT 255, flow TEXT NOT NULL DEFAULT '',
+                  flow_direction INTEGER NOT NULL DEFAULT 3, mbr_ul_kbps INTEGER NOT NULL DEFAULT 0,
+                  mbr_dl_kbps INTEGER NOT NULL DEFAULT 0, gbr_ul_kbps INTEGER NOT NULL DEFAULT 0,
+                  gbr_dl_kbps INTEGER NOT NULL DEFAULT 0,
+                  PRIMARY KEY (imsi, sst, sd, dnn, rule_id)
+                )
+            ''')
+            raw_conn.commit()
+            raw_conn.close()
+
+            # open_epc_db must migrate arp_priority, arp_preempt_cap, arp_preempt_vuln cleanly
+            conn = server.open_epc_db(db_path)
+            pcc_cols = {r[1] for r in conn.execute('PRAGMA table_info(subscriber_pcc_rules)')}
+            conn.close()
+            self.assertTrue({'arp_priority', 'arp_preempt_cap', 'arp_preempt_vuln'}.issubset(pcc_cols))
+
+            db = server.Database()
+            db.demo = False
+            db.path = db_path
+
+            # Reject XML metacharacters / empty method in IFC, and >15 digits in MSISDN
+            for bad_field in (
+                {'ifc': '10|sip:as.example;foo="bar"|0|INVITE'},
+                {'ifc': '10|sip:<script>|0|INVITE'},
+                {'ifc': '10|sip:as.example|0|'},
+                {'msisdn': '+861390000000123456'},
+            ):
+                with self.assertRaises(ValueError):
+                    db.change(dict(self.data, **bad_field))
+
+            # Add two subscribers: sub1 with extended sessions/pcc_rules and orphan (sst, sd) slices + uppercase SD
+            imsi1 = '901700000000201'
+            imsi2 = '901700000000202'
+            db.change(dict(
+                self.data,
+                imsi=imsi1,
+                ip='dynamic',
+                msisdn='+8613900000201',
+                slice_sst='1',
+                slice_sd='AABBCC',
+                extra_slices='',  # intentionally empty to verify auto-registration of orphan slices!
+                sessions='1|AABBCC|ims|5|1|1000|1000;2|DDEEFF|internet|8|6|500|1000|2|2|1|10.45.0.50',
+                pcc_rules='3|010203|iot|voice-gbr|1|10|permit out ip from any to assigned|2|128|256|64|64|3|2|2',
+                ifc='10|sip:as.ims.example:5065|0|MESSAGE',
+            ))
+            db.change(dict(self.data, imsi=imsi2, ip='dynamic', sqn='000000000020'))
+
+            conn = server.open_epc_db(db_path)
+            try:
+                # 1) Leading '+' stripped from MSISDN and slice_sd lowercased
+                s1 = conn.execute('SELECT msisdn, slice_sd FROM subscribers WHERE imsi=?', (imsi1,)).fetchone()
+                self.assertEqual((s1['msisdn'], s1['slice_sd']), ('8613900000201', 'aabbcc'))
+
+                # 2) subscriber_slices auto-registered default (1, 'aabbcc') + orphan (2, 'ddeeff') + orphan (3, '010203')
+                slices = list(conn.execute(
+                    'SELECT sst, sd, is_default FROM subscriber_slices WHERE imsi=? ORDER BY is_default DESC, sst',
+                    (imsi1,)))
+                self.assertEqual([(r['sst'], r['sd'], r['is_default']) for r in slices], [
+                    (1, 'aabbcc', 1),
+                    (2, 'ddeeff', 0),
+                    (3, '010203', 0),
+                ])
+
+                # 3) IMS QCI=5 defaulted arp_preempt_cap=2 (ENABLED); internet extended fields stored
+                ims_sess = conn.execute(
+                    'SELECT arp_preempt_cap, arp_preempt_vuln, session_type FROM subscriber_sessions '
+                    'WHERE imsi=? AND dnn=?', (imsi1, 'ims')).fetchone()
+                self.assertEqual(tuple(ims_sess), (2, 1, 3))
+
+                # 4) Simulate concurrent C core advancing SQN on BOTH imsi1 and untouched imsi2
+                conn.execute('UPDATE subscribers SET sqn=? WHERE imsi=?', ('000000000888', imsi1))
+                conn.execute('UPDATE subscribers SET sqn=? WHERE imsi=?', ('000000000999', imsi2))
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Edit imsi1 using 7-field shorthand WITHOUT changing sqn -> must preserve extended PCC/session cols AND live SQNs!
+            db.change(dict(
+                self.data,
+                action='edit',
+                imsi=imsi1,
+                name='Edited-Sub1',
+                key='',
+                op='',
+                sqn='',
+                ip='dynamic',
+                slice_sst='1',
+                slice_sd='AABBCC',
+                sessions='1|aabbcc|ims|5|1|2000|2000;2|ddeeff|internet|8|6|600|1200',
+                pcc_rules='3|010203|iot|voice-gbr|1|20|permit out ip from any to assigned',
+            ))
+
+            conn = server.open_epc_db(db_path)
+            try:
+                sqn1 = conn.execute('SELECT sqn FROM subscribers WHERE imsi=?', (imsi1,)).fetchone()['sqn']
+                sqn2 = conn.execute('SELECT sqn FROM subscribers WHERE imsi=?', (imsi2,)).fetchone()['sqn']
+                self.assertEqual(sqn1, '000000000888')
+                self.assertEqual(sqn2, '000000000999')
+                ext_sess = conn.execute(
+                    'SELECT ambr_ul_kbps, arp_preempt_cap, arp_preempt_vuln, session_type, ip_alloc '
+                    'FROM subscriber_sessions WHERE imsi=? AND dnn=?', (imsi1, 'internet')).fetchone()
+                self.assertEqual(tuple(ext_sess), (600, 2, 2, 1, '10.45.0.50'))
+                ext_pcc = conn.execute(
+                    'SELECT precedence, flow_direction, mbr_ul_kbps, mbr_dl_kbps, gbr_ul_kbps, gbr_dl_kbps, '
+                    'arp_priority, arp_preempt_cap, arp_preempt_vuln '
+                    'FROM subscriber_pcc_rules WHERE imsi=? AND rule_id=?', (imsi1, 'voice-gbr')).fetchone()
+                self.assertEqual(tuple(ext_pcc), (20, 2, 128, 256, 64, 64, 3, 2, 2))
+            finally:
+                conn.close()
+
+            # Create .sqn WAL with higher SQNs for imsi1 & imsi2, then explicitly reset imsi1 SQN and delete imsi2
+            wal_path = Path(str(db_path) + '.sqn')
+            wal_path.write_bytes(
+                server._pack_sqn_wal_record(int(imsi1), 0x888) +
+                server._pack_sqn_wal_record(int(imsi2), 0x999)
+            )
+            db.change(dict(self.data, action='edit', imsi=imsi1, name='Reset-SQN',
+                           key='', op='', sqn='000000000040', ip='dynamic'))
+            db.change(dict(action='delete', imsi=imsi2))
+            wal_bytes = wal_path.read_bytes()
+            self.assertEqual(len(wal_bytes), 28)
+            rec_imsi = struct.unpack('=Q', wal_bytes[:8])[0]
+            rec_sqn = int.from_bytes(wal_bytes[8:14], 'big')
+            self.assertEqual((rec_imsi, rec_sqn), (int(imsi1), 0x40))
+
+            # Verify dual-stack _sync_core_subscribers sends reload + detach to BOTH MME (:9091) and AMF (:9092)
+            calls = []
+            with patch.object(server, 'admin_http_call',
+                              side_effect=lambda url, method, path, payload=None, timeout=None:
+                              (calls.append((url, method, path, payload)) or (200, {'ok': True}))):
+                db.change(dict(action='toggle', imsi=imsi1, enabled='0'))
+            self.assertIn(('http://127.0.0.1:9091', 'POST', '/api/admin/subscribers/reload', {}), calls)
+            self.assertIn(('http://127.0.0.1:9092', 'POST', '/api/admin/subscribers/reload', {}), calls)
+            self.assertIn(('http://127.0.0.1:9091', 'POST', '/api/admin/ue', {'action': 'detach', 'imsi': imsi1}), calls)
+            self.assertIn(('http://127.0.0.1:9092', 'POST', '/api/admin/ue', {'action': 'detach', 'imsi': imsi1}), calls)
+
+    def test_dual_stack_monitor_merges_mme_and_amf_metrics_and_apns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = server.Database()
+            db.demo = False
+            db.path = Path(folder) / 'epc.db'
+            mme_snap = Path(folder) / 'status.tsv'
+            amf_snap = Path(folder) / 'status-amf.tsv'
+            mon = server.Monitor(db, mme_snap)
+            mon.amf_snapshot = amf_snap
+            now = int(time.time())
+            mme_snap.write_text(
+                'M\t8000\t0\t65529\t0\n'
+                's1_setup_ok=2\nspgw_sessions=4\nspgw_dl_expired=19\nadmin_force_detaches=3\n'
+                'B\t101\t1\t301\tLTE-eNB\t301\n'
+                'U\t901700000000001\t170721282\tConnected\t101\t100\t200\tinternet\t301\tUP\t-\t-\n'
+                'A\t1\tinternet\t10.45.0.0/16\t10.45.0.1\t0\t65533\t65529\t4\n',
+                encoding='utf-8',
+            )
+            amf_snap.write_text(
+                'M\t8100\t0\t65530\t0\n'
+                'ng_setup_ok=1\nspgw_sessions=3\nspgw_dl_expired=0\nadmin_force_detaches=2\n'
+                'B\tn201\t1\t301\tNR-gNB\t301\n'
+                'U\t901700000000002\t170721283\tConnected\tn201\t300\t400\tinternet\t301\tNR\t-\t-\n'
+                'A\t1\tinternet\t10.45.0.0/16\t10.45.0.1\t0\t65533\t65530\t3\n'
+                'A\t2\tims\t10.46.0.0/16\t10.46.0.1\t0\t65533\t65532\t1\n',
+                encoding='utf-8',
+            )
+            mon.update(now)
+            self.assertEqual(mon.state['metrics']['spgw_sessions'], 7)
+            self.assertEqual(mon.state['metrics']['admin_force_detaches'], 5)
+            self.assertEqual(mon.state['metrics']['spgw_dl_expired'], 19)
+            apns_by_name = {p['apn']: p for p in mon.state['apns']}
+            self.assertEqual(apns_by_name['internet']['active_sessions'], 7)
+            self.assertEqual(apns_by_name['internet']['free'], 65533 - 7)
+            self.assertEqual(apns_by_name['ims']['active_sessions'], 1)
+            self.assertEqual(mon.state['free'], 65533 - 7)
+
+    def test_spaceborne_pool_size_and_nf_yaml_field_rendering(self):
+        import importlib.util
+        root = server.ROOT.parent
+        tpl_path = root / 'configs' / 'ntn' / 'spaceborne-leo.yaml'
+        spec = importlib.util.spec_from_file_location('render_config', str(root / 'scripts' / 'render_config.py'))
+        rc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rc)
+
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / 'epc.db'
+            with patch.dict(os.environ, {'NTN_TEMPLATE': str(tpl_path), 'NTN_ROOT': str(root), 'EPC_ADMIN_URL': ''}):
+                server._TEMPLATE_CACHE.clear()
+                server.init_runtime_db(db_path)
+                cfg = server.read_core_config(db_path)
+                self.assertEqual(cfg['ue_ip_pool_size'], '65533')
+                db = server.Database()
+                db.demo = False
+                db.path = db_path
+                db.core = cfg
+                db.gateway = server.IPv4(cfg['sgi_if_addr'])
+                db.capacity = int(cfg['ue_ip_pool_size'])
+                db.net = server.subnet(db.gateway, db.capacity)
+                db.apn_profiles = server.parse_apn_profiles_cfg(cfg.get('apn_profiles', ''))
+                self.assertEqual(str(db.net), '10.45.0.0/16')
+                # Static IP 10.45.200.10 inside 10.45.0.0/16 must be accepted!
+                db.change(dict(self.data, imsi='901700000000301', ip='10.45.200.10'))
+                self.assertEqual(db.rows['901700000000301'][9], '10.45.200.10')
+
+                # Save customized bind addrs, DNS, SGi pool, metrics port, and SCEF identities
+                db.save_core(dict(
+                    cfg,
+                    mme_bind_addr='192.168.10.10',
+                    gtpu_bind_addr='192.168.10.10',
+                    dns_addr='114.114.114.114',
+                    dns_ipv6_addr='2400:3200::1',
+                    sgi_if_addr='10.55.0.1',
+                    sgi_if_name='ogstun0',
+                    apn_profiles=(
+                        'ims:10.46.0.0/16:2001:db8:caff::/64:isolate_ues=0;'
+                        'iot:10.47.0.0/16:2001:db8:cb00::/64:isolate_ues=1;'
+                        'iot.sensor:10.48.0.0/24:isolate_ues=1'
+                    ),
+                    strict_apn_match='true',
+                    metrics_bind_addr='127.0.0.2',
+                    metrics_port='9095',
+                    scef_origin_host='mme.custom.ntn',
+                    scef_origin_realm='custom.ntn',
+                ))
+                self.assertEqual(db.reload_admin_url(), 'http://127.0.0.2:9095')
+                s_map = rc.load_settings(str(db_path))
+                nf_out, notes = rc.render_nf_yaml(
+                    tpl_path.read_text(encoding='utf-8'),
+                    s_map, folder, folder, lambda name: '/opt/fdx/' + name,
+                )
+                self.assertEqual(notes, [])
+                out_lines = nf_out.splitlines(True)
+                self.assertEqual(rc.yaml_get(out_lines, ('mme', 's1ap', 'server', 'address')), '192.168.10.10')
+                # UPF gets 192.168.10.10 while SGW-U stays on 127.0.0.6 so dual-stack UDP 2152 never collides!
+                self.assertEqual(rc.yaml_get(out_lines, ('upf', 'gtpu', 'server', 'address')), '192.168.10.10')
+                self.assertEqual(rc.yaml_get(out_lines, ('sgwu', 'gtpu', 'server', 'address')), '127.0.0.6')
+                self.assertEqual(rc.yaml_get(out_lines, ('mme', 'ntn', 'admin_bind_addr')), '127.0.0.2')
+                self.assertEqual(rc.yaml_get(out_lines, ('mme', 'ntn', 'admin_port')), '9095')
+                self.assertEqual(rc.yaml_get(out_lines, ('mme', 'ntn', 'scef', 'origin_host')), 'mme.custom.ntn')
+                self.assertEqual(rc.yaml_get(out_lines, ('mme', 'ntn', 'scef', 'origin_realm')), 'custom.ntn')
+                self.assertEqual(rc.yaml_get(out_lines, ('upf', 'ntn', 'strict_apn_match')), 'true')
+                d_after = rc.dump_defaults(nf_out)
+                self.assertEqual(d_after['mme.dns_addr'], '114.114.114.114')
+                self.assertEqual(d_after['mme.dns_ipv6_addr'], '2400:3200::1')
+                self.assertEqual(d_after['spgw.sgi_if_addr'], '10.55.0.1')
+                self.assertEqual(d_after['spgw.sgi_if_name'], 'ogstun0')
+                self.assertIn('ims:10.46.0.0/16', d_after['spgw.apn_profiles'])
+                self.assertIn('iot.sensor:10.48.0.0/24:isolate_ues=1', d_after['spgw.apn_profiles'])
+
 
 if __name__ == '__main__':
     unittest.main()

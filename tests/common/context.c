@@ -1614,6 +1614,7 @@ test_bearer_t *test_qos_flow_find_by_qfi(test_sess_t *sess, uint8_t qfi)
     return NULL;
 }
 
+#ifdef OGS_HAVE_MONGODB
 static int64_t test_db_count(mongoc_collection_t *collection,
         const bson_t *query, bson_error_t *error)
 {
@@ -1760,6 +1761,100 @@ static int test_db_insert_eir_fixture(test_ue_t *test_ue)
     return OGS_OK;
 }
 
+#else /* !OGS_HAVE_MONGODB */
+
+/* Equipment (EIR) fixtures are rows of the SQLite eir table */
+static int test_db_remove_eir_fixture(test_ue_t *test_ue)
+{
+    test_ue_t *other;
+    char *pei, *supi;
+    int rv;
+
+    if (!test_ue->eir_fixture_id)
+        return OGS_OK;
+
+    /* Two local UE contexts can refer to the same subscriber/equipment pair.
+     * Keep its record until the last owning context is removed. */
+    ogs_list_for_each(&self.test_ue_list, other) {
+        if (other != test_ue && other->eir_fixture_id &&
+                !strcmp(other->eir_fixture_id, test_ue->eir_fixture_id)) {
+            ogs_free(test_ue->eir_fixture_id);
+            test_ue->eir_fixture_id = NULL;
+            return OGS_OK;
+        }
+    }
+
+    /* "open5gs-test-eir:<pei>:<supi>" */
+    pei = ogs_strdup(test_ue->eir_fixture_id + strlen("open5gs-test-eir:"));
+    ogs_assert(pei);
+    supi = strchr(pei, ':');
+    ogs_assert(supi);
+    *supi++ = '\0';
+    rv = test_db_sqlite_eir_remove(pei, supi);
+    ogs_free(pei);
+    ogs_free(test_ue->eir_fixture_id);
+    test_ue->eir_fixture_id = NULL;
+    return rv;
+}
+
+int test_db_cleanup_eir(void)
+{
+    test_ue_t *test_ue;
+    int rv = OGS_OK;
+
+    if (!context_initialized)
+        return OGS_OK;
+    ogs_list_for_each(&self.test_ue_list, test_ue) {
+        if (test_db_remove_eir_fixture(test_ue) != OGS_OK)
+            rv = OGS_ERROR;
+    }
+    return rv;
+}
+
+static int test_db_insert_eir_fixture(test_ue_t *test_ue)
+{
+    char imeisv[OGS_MAX_IMEISV_BCD_LEN + 1];
+    char *pei, *id;
+    int rv;
+
+    if (!test_ue->supi || ogs_nas_imeisv_to_bcd(
+                &test_ue->mobile_identity_imeisv,
+                sizeof(test_ue->mobile_identity_imeisv), imeisv) != OGS_OK ||
+            !ogs_bcd_string_is_valid(imeisv, OGS_MAX_IMEISV_BCD_LEN)) {
+        ogs_error("Cannot provision equipment for an invalid test UE identity");
+        return OGS_ERROR;
+    }
+
+    pei = ogs_msprintf("imeisv-%s", imeisv);
+    ogs_assert(pei);
+    id = ogs_msprintf("open5gs-test-eir:%s:%s", pei, test_ue->supi);
+    ogs_assert(id);
+    if (test_ue->eir_fixture_id && strcmp(test_ue->eir_fixture_id, id)) {
+        ogs_error("Remove the previous test EIR fixture before changing identity");
+        ogs_free(id);
+        ogs_free(pei);
+        return OGS_ERROR;
+    }
+
+    /* Track ownership before writing: an uncertain write is cleaned up too. */
+    if (!test_ue->eir_fixture_id)
+        test_ue->eir_fixture_id = id;
+    else
+        ogs_free(id);
+    rv = test_db_sqlite_eir_put(pei, test_ue->supi);
+    ogs_free(pei);
+    if (rv != OGS_OK) {
+        ogs_error("Cannot provision test EIR fixture");
+        return OGS_ERROR;
+    }
+
+    /* EPS Security Mode Complete carries IMEISV only when explicitly set. */
+    test_ue->mobile_identity_imeisv_presence = true;
+    return OGS_OK;
+}
+#endif /* OGS_HAVE_MONGODB */
+
+#ifdef OGS_HAVE_MONGODB
 void test_db_init(void)
 {
     ogs_assert(ogs_config()->subscriber_file || ogs_config()->db_uri);
@@ -1903,6 +1998,69 @@ int test_db_remove_ue(test_ue_t *test_ue)
 
     return rv;
 }
+
+#else /* !OGS_HAVE_MONGODB */
+
+void test_db_init(void)
+{
+    ogs_assert(ogs_config()->db_uri);
+    ogs_assert(ogs_dbi_mongodb_init(ogs_config()->db_uri) == OGS_OK);
+}
+
+void test_db_final(void)
+{
+    ogs_assert(test_db_cleanup_eir() == OGS_OK);
+    ogs_dbi_mongodb_final();
+}
+
+int test_db_insert_subscriber(test_ue_t *test_ue, bson_t *doc)
+{
+    int rv;
+
+    ogs_assert(test_ue);
+    ogs_assert(doc);
+
+    ogs_hex_from_string(
+            test_ue->k_string, test_ue->k, sizeof(test_ue->k));
+    ogs_hex_from_string(
+            test_ue->opc_string, test_ue->opc, sizeof(test_ue->opc));
+
+    rv = test_db_sqlite_insert(
+            test_ue->imsi, test_ue->k_string, test_ue->opc_string, doc);
+    bson_destroy(doc);
+    return rv;
+}
+
+int test_db_insert_ue(test_ue_t *test_ue, bson_t *doc)
+{
+    int rv = test_db_insert_subscriber(test_ue, doc);
+
+    if (rv == OGS_OK && ogs_global_conf()->parameter.eir_count > 0) {
+        rv = test_db_insert_eir_fixture(test_ue);
+        if (rv != OGS_OK && test_db_remove_ue(test_ue) != OGS_OK)
+            ogs_error("Cannot roll back the failed test UE fixture");
+    }
+    return rv;
+}
+
+int test_db_remove_subscriber(test_ue_t *test_ue)
+{
+    ogs_assert(test_ue);
+    return test_db_sqlite_remove(test_ue->imsi);
+}
+
+int test_db_remove_ue(test_ue_t *test_ue)
+{
+    int rv;
+
+    ogs_assert(test_ue);
+    rv = test_db_remove_eir_fixture(test_ue);
+    if (test_db_remove_subscriber(test_ue) != OGS_OK)
+        rv = OGS_ERROR;
+    return rv;
+}
+
+#endif /* OGS_HAVE_MONGODB */
 
 bson_t *test_db_new_simple(test_ue_t *test_ue)
 {

@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 #define OGS_UE_STORE_VERSION 1
+#define OGS_CIOT_TIMER_DEACTIVATED UINT32_MAX
 
 typedef struct ogs_psm_edrx_cfg_s {
     bool psm_enable;

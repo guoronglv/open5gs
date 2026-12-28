@@ -395,6 +395,10 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                 if (r != OGS_OK)
                                     ogs_error("[UE:%d] Cannot delete PCF "
                                             "AM policy association [%d]", amf_ue->id, r);
+                            } else if (state ==
+                                    AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED) {
+                                OGS_FSM_TRAN(&amf_ue->sm,
+                                        &gmm_state_ue_context_will_remove);
                             }
                         }
                     }
@@ -684,6 +688,10 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                         if (r != OGS_OK)
                                             ogs_error("[UE:%d] Cannot delete PCF "
                                                     "AM policy association [%d]", amf_ue->id, r);
+                                    } else if (state ==
+                                            AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED) {
+                                        OGS_FSM_TRAN(&amf_ue->sm,
+                                                &gmm_state_ue_context_will_remove);
                                     }
                                 }
                             }
@@ -1245,6 +1253,10 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                 if (r != OGS_OK)
                                     ogs_error("[UE:%d] Cannot delete PCF "
                                             "AM policy association [%d]", amf_ue->id, r);
+                            } else if (state ==
+                                    AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED) {
+                                OGS_FSM_TRAN(&amf_ue->sm,
+                                        &gmm_state_ue_context_will_remove);
                             }
                         }
                     }
@@ -1477,6 +1489,10 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                         if (r != OGS_OK)
                                             ogs_error("[UE:%d] Cannot delete PCF "
                                                     "AM policy association [%d]", amf_ue->id, r);
+                                    } else if (state ==
+                                            AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED) {
+                                        OGS_FSM_TRAN(&amf_ue->sm,
+                                                &gmm_state_ue_context_will_remove);
                                     }
                                 }
                             }
@@ -1921,10 +1937,13 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
                                 amf_ue->supi);
                 }
 
-                if (amf_ue->next.m_tmsi)
+                if (amf_ue->next.m_tmsi) {
                     OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
-                else
+                } else {
                     OGS_FSM_TRAN(s, &gmm_state_registered);
+                    if (amf_sess_xact_count(amf_ue) == xact_count)
+                        amf_ntn_sms_flush_ue(amf_ue);
+                }
 
             } else {
                 r = amf_ue_sbi_discover_and_send(
@@ -3790,8 +3809,10 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
                     AMF_UE_CLEAR_N2_TRANSFER(
                             amf_ue, pdu_session_resource_setup_request);
 
-                    if (!amf_ue->next.m_tmsi)
+                    if (!amf_ue->next.m_tmsi) {
                         OGS_FSM_TRAN(s, &gmm_state_registered);
+                        amf_ntn_sms_flush_ue(amf_ue);
+                    }
                     break;
 
                 CASE(OGS_SBI_HTTP_METHOD_DELETE)
@@ -3978,6 +3999,7 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
                         amf_ue->nas.registration.value);
             }
             OGS_FSM_TRAN(s, &gmm_state_registered);
+            amf_ntn_sms_flush_ue(amf_ue);
             break;
 
         case OGS_NAS_5GS_REGISTRATION_REQUEST:
@@ -4359,10 +4381,13 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
                                 amf_ue->supi);
                 }
 
-                if (amf_ue->next.m_tmsi)
+                if (amf_ue->next.m_tmsi) {
                     OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
-                else
+                } else {
                     OGS_FSM_TRAN(s, &gmm_state_registered);
+                    if (amf_sess_xact_count(amf_ue) == xact_count)
+                        amf_ntn_sms_flush_ue(amf_ue);
+                }
 
             } else {
                 memset(&param, 0, sizeof(param));

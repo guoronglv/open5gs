@@ -68,6 +68,8 @@ int gmm_handle_ul_nas_transport(
 void amf_ntn_sms_open(void);
 void amf_ntn_sms_close(void);
 void amf_ntn_sms_poll(void);
+void amf_ntn_sms_flush_ue(amf_ue_t *amf_ue);
+void amf_ntn_notify_rat_change(amf_ue_t *amf_ue);
 #endif
 
 #ifdef __cplusplus

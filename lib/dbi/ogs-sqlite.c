@@ -23,15 +23,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
+
+#ifdef O_BINARY
+#define OGS_SQLITE_O_BINARY O_BINARY
+#else
+#define OGS_SQLITE_O_BINARY 0
 #endif
 
 #define OGS_SQLITE_NUM_SHARDS       16
 #define OGS_SQLITE_MAX_APNS         16
 #define OGS_SQLITE_MAX_TACS         32
+#define OGS_SQLITE_MAX_SLICE_ROWS   16
 #define OGS_SQLITE_SQN_WAL_REC_LEN  28
-#define OGS_SQLITE_SYNC_INTERVAL_US (2 * 1000 * 1000)
+/* Two stat() calls per lookup, so a row written by another process (the NMS,
+ * a test) is visible to the next query. */
+#define OGS_SQLITE_SYNC_INTERVAL_US (1 * 1000)
 
 typedef struct ogs_sqlite_sub_s {
     ogs_lnode_t lnode;
@@ -39,6 +51,7 @@ typedef struct ogs_sqlite_sub_s {
     uint64_t imsi_u64;
     char imsi[16];
     char msisdn[20];
+    char msisdn2[20];   /* additional number */
     char name[64];
     bool use_xor;
 
@@ -67,11 +80,13 @@ typedef struct ogs_sqlite_sub_s {
     uint8_t slice_sst;
     char slice_sd[8];
     bool enabled;
+    bool seen;
 
     char imeisv[OGS_MAX_IMEISV_BCD_LEN + 1];
     char mme_host[OGS_MAX_FQDN_LEN + 1];
     char mme_realm[OGS_MAX_FQDN_LEN + 1];
     bool purge_flag;
+    bool cs_allowed;    /* circuit-switched services (CSFB, SMS over SGs) */
 } ogs_sqlite_sub_t;
 
 typedef struct ogs_sqlite_shard_s {
@@ -81,12 +96,14 @@ typedef struct ogs_sqlite_shard_s {
 
 typedef struct ogs_sqlite_ctx_s {
     bool enabled;
+    bool mutexes_initialized;
     char db_path[OGS_MAX_FILEPATH_LEN];
     uint8_t master_key[32];
     bool has_master_key;
 
     int sqn_fd;
     ogs_thread_mutex_t wal_mutex;
+    ogs_thread_mutex_t sync_lock;
     ogs_time_t last_sync_time;
     time_t last_db_mtime;
     uint64_t last_sig;
@@ -97,7 +114,40 @@ typedef struct ogs_sqlite_ctx_s {
     ogs_sqlite_shard_t shards[OGS_SQLITE_NUM_SHARDS];
 } ogs_sqlite_ctx_t;
 
+typedef struct sqlite_sqn_pair_s {
+    uint64_t imsi_u64;
+    uint64_t sqn;
+} sqlite_sqn_pair_t;
+
 static ogs_sqlite_ctx_t g_sqlite_ctx;
+
+static unsigned long sqlite_get_pid(void)
+{
+#if defined(_WIN32)
+    return (unsigned long)_getpid();
+#else
+    return (unsigned long)getpid();
+#endif
+}
+
+static uint64_t hash_stat_sig(uint64_t sig, const struct stat *st)
+{
+#if defined(__APPLE__)
+    uint64_t sec = (uint64_t)st->st_mtimespec.tv_sec;
+    uint64_t nsec = (uint64_t)st->st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    uint64_t sec = (uint64_t)st->st_mtime;
+    uint64_t nsec = 0;
+#else
+    uint64_t sec = (uint64_t)st->st_mtim.tv_sec;
+    uint64_t nsec = (uint64_t)st->st_mtim.tv_nsec;
+#endif
+
+    sig = (sig ^ sec) * 1099511628211ULL;
+    sig = (sig ^ nsec) * 1099511628211ULL;
+    sig = (sig ^ (uint64_t)st->st_size) * 1099511628211ULL;
+    return sig;
+}
 
 /*
  * Change signature of the DB file and its WAL (the Web NMS writes in WAL mode,
@@ -109,17 +159,13 @@ static uint64_t db_signature(void)
     char wal[OGS_MAX_FILEPATH_LEN + 8];
     uint64_t sig = 1469598103934665603ULL;
 
-    if (stat(g_sqlite_ctx.db_path, &st) == 0) {
-        sig = (sig ^ (uint64_t)st.st_mtim.tv_sec) * 1099511628211ULL;
-        sig = (sig ^ (uint64_t)st.st_mtim.tv_nsec) * 1099511628211ULL;
-        sig = (sig ^ (uint64_t)st.st_size) * 1099511628211ULL;
-    }
+    if (stat(g_sqlite_ctx.db_path, &st) == 0)
+        sig = hash_stat_sig(sig, &st);
+
     ogs_snprintf(wal, sizeof(wal), "%s-wal", g_sqlite_ctx.db_path);
-    if (stat(wal, &st) == 0) {
-        sig = (sig ^ (uint64_t)st.st_mtim.tv_sec) * 1099511628211ULL;
-        sig = (sig ^ (uint64_t)st.st_mtim.tv_nsec) * 1099511628211ULL;
-        sig = (sig ^ (uint64_t)st.st_size) * 1099511628211ULL;
-    }
+    if (stat(wal, &st) == 0)
+        sig = hash_stat_sig(sig, &st);
+
     return sig;
 }
 
@@ -128,6 +174,30 @@ static void secure_zero(void *ptr, size_t len)
     volatile uint8_t *p = (volatile uint8_t *)ptr;
     while (len--) {
         *p++ = 0;
+    }
+}
+
+static void ensure_parent_dir(const char *path)
+{
+    char dir_buf[OGS_MAX_FILEPATH_LEN];
+    char *slash, *bslash, *sep;
+
+    if (!path || !path[0])
+        return;
+
+    ogs_cpystrn(dir_buf, path, sizeof(dir_buf));
+    slash = strrchr(dir_buf, '/');
+    bslash = strrchr(dir_buf, '\\');
+    sep = slash;
+    if (bslash && (!sep || bslash > sep))
+        sep = bslash;
+    if (sep && sep != dir_buf) {
+        *sep = '\0';
+#if defined(_WIN32)
+        (void)CreateDirectoryA(dir_buf, NULL);
+#else
+        (void)mkdir(dir_buf, 0700);
+#endif
     }
 }
 
@@ -141,9 +211,18 @@ static bool parse_imsi_u64(const char *imsi_str, uint64_t *out)
 {
     char *endp = NULL;
     unsigned long long v;
+    size_t i, len;
 
     if (!imsi_str || !imsi_str[0] || !out)
         return false;
+
+    len = strlen(imsi_str);
+    if (len == 0 || len > OGS_MAX_IMSI_BCD_LEN)
+        return false;
+    for (i = 0; i < len; i++) {
+        if (imsi_str[i] < '0' || imsi_str[i] > '9')
+            return false;
+    }
 
     v = strtoull(imsi_str, &endp, 10);
     if (!endp || *endp != '\0' || v == 0)
@@ -151,6 +230,74 @@ static bool parse_imsi_u64(const char *imsi_str, uint64_t *out)
 
     *out = (uint64_t)v;
     return true;
+}
+
+/*
+ * Strip leading whitespace and E.164 '+', validate digits, and cap to
+ * OGS_MAX_MSISDN_BCD_LEN (15) digits so ogs_bcd_to_buffer() is always safe.
+ */
+static void sanitize_msisdn_bcd(const char *raw, char *out, size_t out_size)
+{
+    const char *p = raw;
+    size_t n = 0;
+
+    if (!out || out_size == 0)
+        return;
+    out[0] = '\0';
+    if (!p)
+        return;
+
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (*p == '+')
+        p++;
+
+    while (*p && *p >= '0' && *p <= '9') {
+        if (n < OGS_MAX_MSISDN_BCD_LEN && n + 1 < out_size)
+            out[n++] = *p;
+        p++;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+
+    if (*p != '\0') {
+        out[0] = '\0';
+        return;
+    }
+    out[n] = '\0';
+}
+
+/* The msisdn column holds up to two numbers separated by ',' or ';' */
+static void split_msisdn_list(const char *raw,
+        char *first, size_t first_size, char *second, size_t second_size)
+{
+    char tmp[64];
+    char *sep;
+
+    if (first_size)
+        first[0] = '\0';
+    if (second_size)
+        second[0] = '\0';
+    if (!raw)
+        return;
+    ogs_cpystrn(tmp, raw, sizeof(tmp));
+    sep = strpbrk(tmp, ",;");
+    if (sep)
+        *sep++ = '\0';
+    sanitize_msisdn_bcd(tmp, first, first_size);
+    if (sep)
+        sanitize_msisdn_bcd(sep, second, second_size);
+}
+
+static void normalize_msisdn_list(const char *raw, char *out, size_t out_size)
+{
+    char a[OGS_MAX_MSISDN_BCD_LEN + 1], b[OGS_MAX_MSISDN_BCD_LEN + 1];
+
+    split_msisdn_list(raw, a, sizeof(a), b, sizeof(b));
+    if (a[0] && b[0])
+        ogs_snprintf(out, out_size, "%s,%s", a, b);
+    else
+        ogs_cpystrn(out, a[0] ? a : b, out_size);
 }
 
 static const char *strip_supi_prefix(const char *supi)
@@ -187,7 +334,8 @@ static void bytes_to_hex(const uint8_t *in, size_t len, char *out)
     out[len * 2] = '\0';
 }
 
-static bool hex_to_bytes(const char *hex, uint8_t *out, size_t max_bytes, size_t *out_len)
+static bool hex_to_bytes(
+        const char *hex, uint8_t *out, size_t max_bytes, size_t *out_len)
 {
     size_t slen, nbytes, i;
 
@@ -262,7 +410,7 @@ static void secretbox_derive_keys(
 static bool csprng_bytes(uint8_t *buf, size_t len)
 {
 #if !defined(_WIN32)
-    int fd = open("/dev/urandom", O_RDONLY);
+    int fd = open("/dev/urandom", O_RDONLY | OGS_SQLITE_O_BINARY);
     if (fd >= 0) {
         size_t off = 0;
         while (off < len) {
@@ -402,56 +550,125 @@ bool ogs_dbi_secretbox_decrypt(
     return true;
 }
 
-static bool load_or_create_master_key(const char *db_path, uint8_t key_out[32])
+static bool read_existing_master_key(const char *key_path, uint8_t key_out[32])
 {
-    char key_path[OGS_MAX_FILEPATH_LEN];
     struct stat st;
     int fd;
+    size_t off = 0;
 
-    ogs_snprintf(key_path, sizeof(key_path), "%s.key", db_path);
-    if (stat(key_path, &st) == 0) {
-        ssize_t r;
-        if (!S_ISREG(st.st_mode) || st.st_size != 32)
-            return false;
-        fd = open(key_path, O_RDONLY);
-        if (fd < 0)
-            return false;
-        r = read(fd, key_out, 32);
-        close(fd);
-#if !defined(_WIN32)
-        chmod(key_path, 0600);
+    if (stat(key_path, &st) != 0)
+        return false;
+#if defined(S_ISREG)
+    if (!S_ISREG(st.st_mode))
+        return false;
 #endif
-        return r == 32;
-    }
-
-    if (!csprng_bytes(key_out, 32))
+    if (st.st_size != 32)
         return false;
 
-    fd = open(key_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) {
-        if (errno == EEXIST) {
-            ssize_t r;
-            fd = open(key_path, O_RDONLY);
-            if (fd < 0)
-                return false;
-            r = read(fd, key_out, 32);
-            close(fd);
-            return r == 32;
+    fd = open(key_path, O_RDONLY | OGS_SQLITE_O_BINARY);
+    if (fd < 0)
+        return false;
+
+    while (off < 32) {
+        int r = (int)read(fd, key_out + off, 32 - off);
+        if (r > 0) {
+            off += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
         }
+    }
+    close(fd);
+#if !defined(_WIN32)
+    (void)chmod(key_path, 0600);
+#endif
+    return off == 32;
+}
+
+static bool load_or_create_master_key(const char *db_path, uint8_t key_out[32])
+{
+    char key_path[OGS_MAX_FILEPATH_LEN + 8];
+    char tmp_path[OGS_MAX_FILEPATH_LEN + 48];
+    uint8_t candidate[32];
+    struct stat st;
+    int fd;
+    size_t off = 0;
+
+    ensure_parent_dir(db_path);
+    ogs_snprintf(key_path, sizeof(key_path), "%s.key", db_path);
+
+    if (stat(key_path, &st) == 0)
+        return read_existing_master_key(key_path, key_out);
+
+    if (!csprng_bytes(candidate, 32))
         return false;
+
+    ogs_snprintf(tmp_path, sizeof(tmp_path), "%s.key.tmp.%lu",
+            db_path, sqlite_get_pid());
+    fd = open(tmp_path,
+            O_WRONLY | O_CREAT | O_TRUNC | OGS_SQLITE_O_BINARY, 0600);
+    if (fd < 0) {
+        secure_zero(candidate, sizeof(candidate));
+        return read_existing_master_key(key_path, key_out);
     }
 
-    if (write(fd, key_out, 32) != 32) {
+    while (off < 32) {
+        int w = (int)write(fd, candidate + off, 32 - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (off != 32) {
         close(fd);
-        unlink(key_path);
+        (void)remove(tmp_path);
+        secure_zero(candidate, sizeof(candidate));
         return false;
     }
 #if !defined(_WIN32)
-    fsync(fd);
-    chmod(key_path, 0600);
+    (void)fsync(fd);
+    (void)chmod(tmp_path, 0600);
 #endif
     close(fd);
-    return true;
+
+    /*
+     * Atomically publish the fully-written 32-byte temporary file so
+     * concurrent daemon startups never observe a 0-byte .key file and
+     * never overwrite a peer daemon's winning key.
+     */
+#if !defined(_WIN32)
+    if (link(tmp_path, key_path) == 0) {
+        (void)unlink(tmp_path);
+        memcpy(key_out, candidate, 32);
+        secure_zero(candidate, sizeof(candidate));
+        return true;
+    }
+    if (errno == EEXIST) {
+        (void)unlink(tmp_path);
+        secure_zero(candidate, sizeof(candidate));
+        return read_existing_master_key(key_path, key_out);
+    }
+#endif
+
+    if (stat(key_path, &st) == 0) {
+        (void)remove(tmp_path);
+        secure_zero(candidate, sizeof(candidate));
+        return read_existing_master_key(key_path, key_out);
+    }
+
+    if (rename(tmp_path, key_path) == 0) {
+        memcpy(key_out, candidate, 32);
+        secure_zero(candidate, sizeof(candidate));
+        return true;
+    }
+
+    (void)remove(tmp_path);
+    secure_zero(candidate, sizeof(candidate));
+    return read_existing_master_key(key_path, key_out);
 }
 
 static void sqn_u64_to_be6(uint64_t sqn, uint8_t out6[6])
@@ -537,6 +754,17 @@ static void trim_inplace(char *s)
                        s[len - 1] == '\r' || s[len - 1] == '\n')) {
         s[--len] = '\0';
     }
+}
+
+static void lowercase_copy(char *dst, const char *src, size_t dst_size)
+{
+    size_t i;
+
+    if (!dst || dst_size == 0)
+        return;
+    ogs_cpystrn(dst, src ? src : "", dst_size);
+    for (i = 0; dst[i]; i++)
+        dst[i] = (char)tolower((unsigned char)dst[i]);
 }
 
 static void parse_apn_list_into_sub(const char *raw, ogs_sqlite_sub_t *sub)
@@ -673,7 +901,32 @@ static bool sqlite_exec_simple(sqlite3 *db, const char *sql)
     return rc == SQLITE_OK;
 }
 
-static bool sqlite_table_has_column(sqlite3 *db, const char *table, const char *column)
+static bool open_sqlite_handle(const char *path, sqlite3 **out_db)
+{
+    sqlite3 *db = NULL;
+
+    if (!path || !path[0] || !out_db)
+        return false;
+    *out_db = NULL;
+
+    if (sqlite3_open(path, &db) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return false;
+    }
+
+    sqlite3_busy_timeout(db, 2000);
+    if (!sqlite_exec_simple(db, "PRAGMA foreign_keys=ON;")) {
+        sqlite3_close(db);
+        return false;
+    }
+
+    *out_db = db;
+    return true;
+}
+
+static bool sqlite_table_has_column(
+        sqlite3 *db, const char *table, const char *column)
 {
     sqlite3_stmt *stmt = NULL;
     char sql[128];
@@ -693,6 +946,20 @@ static bool sqlite_table_has_column(sqlite3 *db, const char *table, const char *
     return found;
 }
 
+static bool ensure_table_column(
+        sqlite3 *db, const char *table, const char *column,
+        const char *col_def)
+{
+    char sql[256];
+
+    if (sqlite_table_has_column(db, table, column))
+        return true;
+
+    ogs_snprintf(sql, sizeof(sql),
+            "ALTER TABLE %s ADD COLUMN %s %s;", table, column, col_def);
+    return sqlite_exec_simple(db, sql);
+}
+
 static void migrate_legacy_eir_table(sqlite3 *db)
 {
     if (!sqlite_table_has_column(db, "eir", "imei") ||
@@ -707,13 +974,20 @@ static void migrate_legacy_eir_table(sqlite3 *db)
             "PRIMARY KEY (pei, supi));");
     sqlite_exec_simple(db,
             "INSERT OR IGNORE INTO eir_ntn(pei, supi, status) "
-            "SELECT imei, CASE WHEN imsi IS NULL THEN '' ELSE imsi END, "
+            "SELECT "
+            "CASE "
+            "WHEN imei LIKE 'imei-%' OR imei LIKE 'imeisv-%' THEN imei "
+            "ELSE 'imei-' || imei END, "
+            "CASE "
+            "WHEN imsi IS NULL OR imsi = '' THEN '' "
+            "WHEN imsi LIKE 'imsi-%' THEN imsi "
+            "ELSE 'imsi-' || imsi END, "
             "CASE status "
             "WHEN 1 THEN 'WHITELISTED' "
             "WHEN 2 THEN 'BLACKLISTED' "
             "WHEN 3 THEN 'GREYLISTED' "
             "ELSE CAST(status AS TEXT) END "
-            "FROM eir;");
+            "FROM eir WHERE imei IS NOT NULL AND imei != '';");
     sqlite_exec_simple(db, "DROP TABLE eir;");
     sqlite_exec_simple(db, "ALTER TABLE eir_ntn RENAME TO eir;");
 }
@@ -740,20 +1014,11 @@ static void migrate_legacy_sms_queue(sqlite3 *db)
     sqlite_exec_simple(db, "ALTER TABLE sms_queue_ntn RENAME TO sms_queue;");
 }
 
-static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
+static bool open_and_ensure_schema(const char *path)
 {
     sqlite3 *db = NULL;
-    char dir_buf[OGS_MAX_FILEPATH_LEN];
-    char *slash;
 
-    ogs_cpystrn(dir_buf, path, sizeof(dir_buf));
-    slash = strrchr(dir_buf, '/');
-    if (slash && slash != dir_buf) {
-        *slash = '\0';
-#if !defined(_WIN32)
-        mkdir(dir_buf, 0700);
-#endif
-    }
+    ensure_parent_dir(path);
 
     if (sqlite3_open_v2(path, &db,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -788,7 +1053,8 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
             "imeisv TEXT NOT NULL DEFAULT '',"
             "mme_host TEXT NOT NULL DEFAULT '',"
             "mme_realm TEXT NOT NULL DEFAULT '',"
-            "purge_flag INTEGER NOT NULL DEFAULT 0);"
+            "purge_flag INTEGER NOT NULL DEFAULT 0,"
+            "cs_allowed INTEGER NOT NULL DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS web_users ("
             "name TEXT PRIMARY KEY,"
             "role TEXT NOT NULL,"
@@ -856,6 +1122,9 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
             "dnn TEXT NOT NULL,"
             "rule_id TEXT NOT NULL,"
             "qci INTEGER NOT NULL DEFAULT 9,"
+            "arp_priority INTEGER NOT NULL DEFAULT 8,"
+            "arp_preempt_cap INTEGER NOT NULL DEFAULT 1,"
+            "arp_preempt_vuln INTEGER NOT NULL DEFAULT 1,"
             "precedence INTEGER NOT NULL DEFAULT 255,"
             "flow TEXT NOT NULL DEFAULT '',"
             "flow_direction INTEGER NOT NULL DEFAULT 3,"
@@ -875,29 +1144,57 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
         return false;
     }
 
-    /* Seamless migration for pre-existing iot-EPC data/epc.db databases */
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN msisdn TEXT NOT NULL DEFAULT '';");
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN slice_sst INTEGER NOT NULL DEFAULT 1;");
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN slice_sd TEXT NOT NULL DEFAULT '';");
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN imeisv TEXT NOT NULL DEFAULT '';");
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN mme_host TEXT NOT NULL DEFAULT '';");
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN mme_realm TEXT NOT NULL DEFAULT '';");
-    sqlite_exec_simple(db,
-            "ALTER TABLE subscribers ADD COLUMN purge_flag INTEGER NOT NULL DEFAULT 0;");
+    /*
+     * Check PRAGMA table_info(...) before issuing any ALTER TABLE so
+     * pre-existing databases migrate seamlessly with zero failing DDLs.
+     */
+    if (!ensure_table_column(db, "subscribers", "msisdn",
+                "TEXT NOT NULL DEFAULT ''") ||
+        !ensure_table_column(db, "subscribers", "slice_sst",
+                "INTEGER NOT NULL DEFAULT 1") ||
+        !ensure_table_column(db, "subscribers", "slice_sd",
+                "TEXT NOT NULL DEFAULT ''") ||
+        !ensure_table_column(db, "subscribers", "imeisv",
+                "TEXT NOT NULL DEFAULT ''") ||
+        !ensure_table_column(db, "subscribers", "mme_host",
+                "TEXT NOT NULL DEFAULT ''") ||
+        !ensure_table_column(db, "subscribers", "mme_realm",
+                "TEXT NOT NULL DEFAULT ''") ||
+        !ensure_table_column(db, "subscribers", "purge_flag",
+                "INTEGER NOT NULL DEFAULT 0") ||
+        !ensure_table_column(db, "subscribers", "cs_allowed",
+                "INTEGER NOT NULL DEFAULT 0") ||
+        !ensure_table_column(db, "subscriber_pcc_rules", "arp_priority",
+                "INTEGER NOT NULL DEFAULT 8") ||
+        !ensure_table_column(db, "subscriber_pcc_rules", "arp_preempt_cap",
+                "INTEGER NOT NULL DEFAULT 1") ||
+        !ensure_table_column(db, "subscriber_pcc_rules", "arp_preempt_vuln",
+                "INTEGER NOT NULL DEFAULT 1")) {
+        sqlite3_close(db);
+        return false;
+    }
+
     migrate_legacy_eir_table(db);
     migrate_legacy_sms_queue(db);
 
+    sqlite3_close(db);
 #if !defined(_WIN32)
-    chmod(path, 0600);
+    (void)chmod(path, 0600);
 #endif
-    *out_db = db;
     return true;
+}
+
+static void build_sqn_wal_record(
+        uint64_t imsi_u64, uint64_t sqn,
+        uint8_t rec[OGS_SQLITE_SQN_WAL_REC_LEN])
+{
+    unsigned i;
+
+    memcpy(rec, &imsi_u64, 8);
+    sqn_u64_to_be6(sqn, rec + 8);
+    for (i = 0; i < 14; i++) {
+        rec[14 + i] = (uint8_t)(~rec[i]);
+    }
 }
 
 /*
@@ -908,7 +1205,7 @@ static bool open_and_ensure_schema(const char *path, sqlite3 **out_db)
  */
 static bool open_and_recover_sqn_wal(void)
 {
-    char wal_path[OGS_MAX_FILEPATH_LEN];
+    char wal_path[OGS_MAX_FILEPATH_LEN + 8];
     struct stat st;
     uint8_t rec[OGS_SQLITE_SQN_WAL_REC_LEN];
     off_t full_bytes, off, valid_end = 0;
@@ -920,7 +1217,8 @@ static bool open_and_recover_sqn_wal(void)
         g_sqlite_ctx.sqn_fd = -1;
     }
 
-    g_sqlite_ctx.sqn_fd = open(wal_path, O_RDWR | O_CREAT | O_APPEND, 0600);
+    g_sqlite_ctx.sqn_fd = open(wal_path,
+            O_RDWR | O_CREAT | O_APPEND | OGS_SQLITE_O_BINARY, 0600);
     if (g_sqlite_ctx.sqn_fd < 0 || fstat(g_sqlite_ctx.sqn_fd, &st) != 0)
         return false;
 
@@ -985,28 +1283,121 @@ static bool open_and_recover_sqn_wal(void)
 static bool append_sqn_wal(uint64_t imsi_u64, uint64_t new_sqn)
 {
     uint8_t rec[OGS_SQLITE_SQN_WAL_REC_LEN];
-    unsigned i;
-    ssize_t written;
+    int written;
 
-    memcpy(rec, &imsi_u64, 8);
-    sqn_u64_to_be6(new_sqn, rec + 8);
-    for (i = 0; i < 14; i++) {
-        rec[14 + i] = (uint8_t)(~rec[i]);
-    }
+    build_sqn_wal_record(imsi_u64, new_sqn, rec);
 
     ogs_thread_mutex_lock(&g_sqlite_ctx.wal_mutex);
     if (g_sqlite_ctx.sqn_fd < 0) {
         ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
         return false;
     }
-    written = write(g_sqlite_ctx.sqn_fd, rec, sizeof(rec));
+    written = (int)write(g_sqlite_ctx.sqn_fd, rec, sizeof(rec));
 #if !defined(_WIN32)
-    if (written == sizeof(rec))
-        fsync(g_sqlite_ctx.sqn_fd);
+    if (written == (int)sizeof(rec))
+        (void)fsync(g_sqlite_ctx.sqn_fd);
 #endif
     ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
 
-    return written == sizeof(rec);
+    return written == (int)sizeof(rec);
+}
+
+/*
+ * Rewrite/compact .sqn WAL from current in-memory shard SQNs so explicit
+ * SQN resets (lowering SQN via upsert) and delete+recreate cycles never
+ * resurrect stale higher SQNs from older WAL records on restart.
+ */
+static bool compact_sqn_wal(void)
+{
+    sqlite_sqn_pair_t *pairs = NULL;
+    size_t count = 0, idx = 0, i;
+    int s, tmp_fd;
+    char wal_path[OGS_MAX_FILEPATH_LEN + 8];
+    char tmp_path[OGS_MAX_FILEPATH_LEN + 48];
+    bool ok = true;
+
+    lock_all_shards();
+    for (s = 0; s < OGS_SQLITE_NUM_SHARDS; s++) {
+        count += (size_t)ogs_list_count(&g_sqlite_ctx.shards[s].sub_list);
+    }
+    if (count > 0) {
+        pairs = ogs_calloc(count, sizeof(*pairs));
+        if (!pairs) {
+            unlock_all_shards();
+            return false;
+        }
+        for (s = 0; s < OGS_SQLITE_NUM_SHARDS; s++) {
+            ogs_sqlite_sub_t *sub = NULL;
+            ogs_list_for_each(&g_sqlite_ctx.shards[s].sub_list, sub) {
+                if (idx < count) {
+                    pairs[idx].imsi_u64 = sub->imsi_u64;
+                    pairs[idx].sqn = sub->sqn;
+                    idx++;
+                }
+            }
+        }
+    }
+    unlock_all_shards();
+
+    ogs_snprintf(wal_path, sizeof(wal_path), "%s.sqn", g_sqlite_ctx.db_path);
+    ogs_snprintf(tmp_path, sizeof(tmp_path), "%s.sqn.tmp.%lu",
+            g_sqlite_ctx.db_path, sqlite_get_pid());
+
+    ogs_thread_mutex_lock(&g_sqlite_ctx.wal_mutex);
+    tmp_fd = open(tmp_path,
+            O_WRONLY | O_CREAT | O_TRUNC | OGS_SQLITE_O_BINARY, 0600);
+    if (tmp_fd < 0) {
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
+        if (pairs)
+            ogs_free(pairs);
+        return false;
+    }
+
+    for (i = 0; i < idx; i++) {
+        uint8_t rec[OGS_SQLITE_SQN_WAL_REC_LEN];
+        build_sqn_wal_record(pairs[i].imsi_u64, pairs[i].sqn, rec);
+        if (write(tmp_fd, rec, sizeof(rec)) != (int)sizeof(rec)) {
+            ok = false;
+            break;
+        }
+    }
+
+#if !defined(_WIN32)
+    if (ok && fsync(tmp_fd) != 0)
+        ok = false;
+    (void)chmod(tmp_path, 0600);
+#endif
+    close(tmp_fd);
+
+    if (!ok) {
+        (void)remove(tmp_path);
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
+        if (pairs)
+            ogs_free(pairs);
+        return false;
+    }
+
+    if (g_sqlite_ctx.sqn_fd >= 0) {
+        close(g_sqlite_ctx.sqn_fd);
+        g_sqlite_ctx.sqn_fd = -1;
+    }
+#if defined(_WIN32)
+    (void)remove(wal_path);
+#endif
+    if (rename(tmp_path, wal_path) != 0) {
+        (void)remove(tmp_path);
+        ok = false;
+    }
+
+    g_sqlite_ctx.sqn_fd = open(wal_path,
+            O_RDWR | O_CREAT | O_APPEND | OGS_SQLITE_O_BINARY, 0600);
+    if (g_sqlite_ctx.sqn_fd < 0)
+        ok = false;
+
+    ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
+    if (pairs)
+        ogs_free(pairs);
+    return ok;
 }
 
 static void persist_sqn_to_sqlite(const char *imsi_bcd, uint64_t new_sqn)
@@ -1016,7 +1407,7 @@ static void persist_sqn_to_sqlite(const char *imsi_bcd, uint64_t new_sqn)
     uint8_t sqn_be[6];
     char sqn_hex[13];
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return;
 
     sqn_u64_to_be6(new_sqn, sqn_be);
@@ -1038,15 +1429,15 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     struct stat st;
-    int loaded = 0;
+    int loaded = 0, rc, shard_i;
     uint64_t sig_before = db_signature();
     const char *sql =
         "SELECT imsi, name, auth, key_hex, op_type, op_hex, amf, sqn, qci, "
         "ip_alloc, allowed_apns, allowed_tacs, ambr, enabled, "
         "msisdn, slice_sst, slice_sd, imeisv, mme_host, mme_realm, "
-        "purge_flag FROM subscribers;";
+        "purge_flag, cs_allowed FROM subscribers;";
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db)) {
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db)) {
         ogs_error("Cannot open SQLite HSS/UDR database [%s]",
                 g_sqlite_ctx.db_path);
         return OGS_ERROR;
@@ -1059,10 +1450,14 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
 
     lock_all_shards();
 
-    if (!preserve_higher_runtime_sqn)
-        clear_all_shards_locked();
+    for (shard_i = 0; shard_i < OGS_SQLITE_NUM_SHARDS; shard_i++) {
+        ogs_sqlite_sub_t *cur = NULL;
+        ogs_list_for_each(&g_sqlite_ctx.shards[shard_i].sub_list, cur) {
+            cur->seen = false;
+        }
+    }
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         const char *imsi_s = (const char *)sqlite3_column_text(stmt, 0);
         const char *name_s = (const char *)sqlite3_column_text(stmt, 1);
         const char *auth_s = (const char *)sqlite3_column_text(stmt, 2);
@@ -1084,17 +1479,31 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
         const char *mme_host_s = (const char *)sqlite3_column_text(stmt, 18);
         const char *mme_realm_s = (const char *)sqlite3_column_text(stmt, 19);
         int purge_val = sqlite3_column_int(stmt, 20);
+        int cs_val = sqlite3_column_int(stmt, 21);
 
         uint64_t imsi_u64 = 0, db_sqn = 0;
         char key_plain[65], op_plain[65];
+        char clean_msisdn[OGS_MAX_MSISDN_BCD_LEN + 1];
+        uint8_t tmp_k[OGS_KEY_LEN];
+        uint8_t tmp_op[OGS_KEY_LEN];
+        uint8_t tmp_opc[OGS_KEY_LEN];
+        uint8_t tmp_amf[OGS_AMF_LEN];
         uint8_t sqn_be[6];
+        bool tmp_use_opc = true;
         size_t sidx, out_len = 0;
         ogs_sqlite_sub_t *sub = NULL, *existing = NULL;
 
         if (!imsi_s || !parse_imsi_u64(imsi_s, &imsi_u64))
             continue;
-        if (!key_stored || !op_stored || !amf_s || !sqn_s)
+
+        sidx = shard_for_imsi_u64(imsi_u64);
+        existing = find_sub_in_shard_locked(sidx, imsi_u64);
+
+        if (!key_stored || !op_stored || !amf_s || !sqn_s) {
+            if (existing)
+                existing->seen = true;
             continue;
+        }
         if (!ogs_dbi_secretbox_decrypt(
                 g_sqlite_ctx.master_key, key_stored,
                 key_plain, sizeof(key_plain), NULL) ||
@@ -1105,15 +1514,61 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
             secure_zero(op_plain, sizeof(op_plain));
             ogs_warn("Failed decrypting secretbox credentials for IMSI [%s]",
                     imsi_s);
+            if (existing)
+                existing->seen = true;
             continue;
         }
 
-        sidx = shard_for_imsi_u64(imsi_u64);
-        existing = find_sub_in_shard_locked(sidx, imsi_u64);
-        sub = existing ? existing : ogs_calloc(1, sizeof(*sub));
-        if (!sub) {
+        memset(tmp_op, 0, sizeof(tmp_op));
+        memset(tmp_opc, 0, sizeof(tmp_opc));
+
+        if (!hex_to_bytes(key_plain, tmp_k, OGS_KEY_LEN, &out_len) ||
+                out_len != OGS_KEY_LEN ||
+            !hex_to_bytes(amf_s, tmp_amf, OGS_AMF_LEN, &out_len) ||
+                out_len != OGS_AMF_LEN ||
+            !hex_to_bytes(sqn_s, sqn_be, 6, &out_len) ||
+                out_len != 6) {
             secure_zero(key_plain, sizeof(key_plain));
             secure_zero(op_plain, sizeof(op_plain));
+            secure_zero(tmp_k, sizeof(tmp_k));
+            if (existing)
+                existing->seen = true;
+            continue;
+        }
+
+        if (op_type_s && strcmp(op_type_s, "op") == 0) {
+            if (!hex_to_bytes(op_plain, tmp_op, OGS_KEY_LEN, &out_len) ||
+                    out_len != OGS_KEY_LEN) {
+                secure_zero(key_plain, sizeof(key_plain));
+                secure_zero(op_plain, sizeof(op_plain));
+                secure_zero(tmp_k, sizeof(tmp_k));
+                secure_zero(tmp_op, sizeof(tmp_op));
+                if (existing)
+                    existing->seen = true;
+                continue;
+            }
+            milenage_opc(tmp_k, tmp_op, tmp_opc);
+        } else {
+            if (!hex_to_bytes(op_plain, tmp_opc, OGS_KEY_LEN, &out_len) ||
+                    out_len != OGS_KEY_LEN) {
+                secure_zero(key_plain, sizeof(key_plain));
+                secure_zero(op_plain, sizeof(op_plain));
+                secure_zero(tmp_k, sizeof(tmp_k));
+                secure_zero(tmp_opc, sizeof(tmp_opc));
+                if (existing)
+                    existing->seen = true;
+                continue;
+            }
+        }
+
+        secure_zero(key_plain, sizeof(key_plain));
+        secure_zero(op_plain, sizeof(op_plain));
+
+        sub = existing ? existing : ogs_calloc(1, sizeof(*sub));
+        if (!sub) {
+            secure_zero(tmp_k, sizeof(tmp_k));
+            secure_zero(tmp_op, sizeof(tmp_op));
+            secure_zero(tmp_opc, sizeof(tmp_opc));
             continue;
         }
 
@@ -1122,52 +1577,25 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
                 (unsigned long long)imsi_u64);
         ogs_cpystrn(sub->name, name_s ? name_s : "ue", sizeof(sub->name));
 
-        if (msisdn_s && msisdn_s[0]) {
-            ogs_cpystrn(sub->msisdn, msisdn_s, sizeof(sub->msisdn));
+        split_msisdn_list(msisdn_s, clean_msisdn, sizeof(clean_msisdn),
+                sub->msisdn2, sizeof(sub->msisdn2));
+        if (clean_msisdn[0]) {
+            ogs_cpystrn(sub->msisdn, clean_msisdn, sizeof(sub->msisdn));
         } else {
             /* Auto-derive deterministic MSISDN from IMSI for VoLTE/VoNR/SMS */
             ogs_cpystrn(sub->msisdn, sub->imsi, sizeof(sub->msisdn));
         }
 
         sub->use_xor = (auth_s && strcmp(auth_s, "xor") == 0);
-        if (!hex_to_bytes(key_plain, sub->k, OGS_KEY_LEN, &out_len) ||
-                out_len != OGS_KEY_LEN ||
-            !hex_to_bytes(amf_s, sub->amf, OGS_AMF_LEN, &out_len) ||
-                out_len != OGS_AMF_LEN ||
-            !hex_to_bytes(sqn_s, sqn_be, 6, &out_len) ||
-                out_len != 6) {
-            secure_zero(key_plain, sizeof(key_plain));
-            secure_zero(op_plain, sizeof(op_plain));
-            if (!existing)
-                free_sub_entry(sub);
-            continue;
-        }
+        sub->use_opc = tmp_use_opc;
+        memcpy(sub->k, tmp_k, OGS_KEY_LEN);
+        memcpy(sub->op, tmp_op, OGS_KEY_LEN);
+        memcpy(sub->opc, tmp_opc, OGS_KEY_LEN);
+        memcpy(sub->amf, tmp_amf, OGS_AMF_LEN);
 
-        if (op_type_s && strcmp(op_type_s, "op") == 0) {
-            sub->use_opc = true;
-            if (!hex_to_bytes(op_plain, sub->op, OGS_KEY_LEN, &out_len) ||
-                    out_len != OGS_KEY_LEN) {
-                secure_zero(key_plain, sizeof(key_plain));
-                secure_zero(op_plain, sizeof(op_plain));
-                if (!existing)
-                    free_sub_entry(sub);
-                continue;
-            }
-            milenage_opc(sub->k, sub->op, sub->opc);
-        } else {
-            sub->use_opc = true;
-            if (!hex_to_bytes(op_plain, sub->opc, OGS_KEY_LEN, &out_len) ||
-                    out_len != OGS_KEY_LEN) {
-                secure_zero(key_plain, sizeof(key_plain));
-                secure_zero(op_plain, sizeof(op_plain));
-                if (!existing)
-                    free_sub_entry(sub);
-                continue;
-            }
-        }
-
-        secure_zero(key_plain, sizeof(key_plain));
-        secure_zero(op_plain, sizeof(op_plain));
+        secure_zero(tmp_k, sizeof(tmp_k));
+        secure_zero(tmp_op, sizeof(tmp_op));
+        secure_zero(tmp_opc, sizeof(tmp_opc));
 
         db_sqn = sqn_be6_to_u64(sqn_be);
         if (!existing || !preserve_higher_runtime_sqn || db_sqn > sub->sqn)
@@ -1179,28 +1607,52 @@ static int reload_subscribers_from_sqlite(bool preserve_higher_runtime_sqn)
         parse_tac_list_into_sub(tacs_s, sub);
         parse_ambr_into_sub(ambr_s, sub);
         sub->slice_sst = (sst_val > 0 && sst_val <= 255) ? (uint8_t)sst_val : 1;
-        ogs_cpystrn(sub->slice_sd, sd_s ? sd_s : "", sizeof(sub->slice_sd));
+        lowercase_copy(sub->slice_sd, sd_s, sizeof(sub->slice_sd));
         ogs_cpystrn(sub->imeisv, imeisv_s ? imeisv_s : "", sizeof(sub->imeisv));
         ogs_cpystrn(sub->mme_host, mme_host_s ? mme_host_s : "",
                 sizeof(sub->mme_host));
         ogs_cpystrn(sub->mme_realm, mme_realm_s ? mme_realm_s : "",
                 sizeof(sub->mme_realm));
         sub->purge_flag = (purge_val != 0);
+        sub->cs_allowed = (cs_val != 0);
         sub->enabled = (enabled_val != 0);
+        sub->seen = true;
 
         if (!existing)
             ogs_list_add(&g_sqlite_ctx.shards[sidx].sub_list, sub);
         loaded++;
     }
 
+    if (rc != SQLITE_DONE) {
+        unlock_all_shards();
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        ogs_warn("SQLite subscriber reload failed (rc=%d) on '%s'; "
+                "keeping existing cache", rc, g_sqlite_ctx.db_path);
+        return OGS_ERROR;
+    }
+
+    for (shard_i = 0; shard_i < OGS_SQLITE_NUM_SHARDS; shard_i++) {
+        ogs_sqlite_sub_t *cur = NULL, *next = NULL;
+        ogs_list_for_each_safe(
+                &g_sqlite_ctx.shards[shard_i].sub_list, next, cur) {
+            if (!cur->seen) {
+                ogs_list_remove(&g_sqlite_ctx.shards[shard_i].sub_list, cur);
+                free_sub_entry(cur);
+            }
+        }
+    }
+
     unlock_all_shards();
     sqlite3_finalize(stmt);
     sqlite3_close(db);
 
+    ogs_thread_mutex_lock(&g_sqlite_ctx.sync_lock);
     if (stat(g_sqlite_ctx.db_path, &st) == 0)
         g_sqlite_ctx.last_db_mtime = st.st_mtime;
     g_sqlite_ctx.last_sig = sig_before;
     g_sqlite_ctx.last_sync_time = ogs_get_monotonic_time();
+    ogs_thread_mutex_unlock(&g_sqlite_ctx.sync_lock);
 
     ogs_info("SQLite DBI loaded %d subscribers across %d shards from '%s'",
             loaded, OGS_SQLITE_NUM_SHARDS, g_sqlite_ctx.db_path);
@@ -1231,8 +1683,13 @@ static void sqlite_sync_main(void *data)
     int i;
     (void)data;
     while (!g_sqlite_ctx.sync_stop) {
-        for (i = 0; i < 10 && !g_sqlite_ctx.sync_stop; i++)
+        for (i = 0; i < 10 && !g_sqlite_ctx.sync_stop; i++) {
+#if defined(_WIN32)
+            Sleep(100);
+#else
             usleep(100 * 1000);
+#endif
+        }
         if (!g_sqlite_ctx.sync_stop)
             (void)ogs_dbi_sqlite_sync(false);
     }
@@ -1251,8 +1708,10 @@ int ogs_dbi_sqlite_init(const char *db_uri_or_path)
 
     if (strncmp(path, "sqlite://", 9) == 0)
         path += 9;
+    if (!path[0])
+        return OGS_ERROR;
 
-    if (g_sqlite_ctx.enabled)
+    if (g_sqlite_ctx.enabled || g_sqlite_ctx.mutexes_initialized)
         ogs_dbi_sqlite_final();
 
     memset(&g_sqlite_ctx, 0, sizeof(g_sqlite_ctx));
@@ -1260,24 +1719,39 @@ int ogs_dbi_sqlite_init(const char *db_uri_or_path)
     ogs_cpystrn(g_sqlite_ctx.db_path, path, sizeof(g_sqlite_ctx.db_path));
 
     ogs_thread_mutex_init(&g_sqlite_ctx.wal_mutex);
+    ogs_thread_mutex_init(&g_sqlite_ctx.sync_lock);
     for (i = 0; i < OGS_SQLITE_NUM_SHARDS; i++) {
         ogs_thread_mutex_init(&g_sqlite_ctx.shards[i].mutex);
         ogs_list_init(&g_sqlite_ctx.shards[i].sub_list);
     }
+    g_sqlite_ctx.mutexes_initialized = true;
+
+    ensure_parent_dir(g_sqlite_ctx.db_path);
 
     if (!load_or_create_master_key(
             g_sqlite_ctx.db_path, g_sqlite_ctx.master_key)) {
         ogs_error("Cannot load or create secretbox master key for '%s'",
                 g_sqlite_ctx.db_path);
+        ogs_dbi_sqlite_final();
         return OGS_ERROR;
     }
     g_sqlite_ctx.has_master_key = true;
 
-    if (reload_subscribers_from_sqlite(false) != OGS_OK)
+    if (!open_and_ensure_schema(g_sqlite_ctx.db_path)) {
+        ogs_error("Cannot initialize SQLite schema for '%s'",
+                g_sqlite_ctx.db_path);
+        ogs_dbi_sqlite_final();
         return OGS_ERROR;
+    }
+
+    if (reload_subscribers_from_sqlite(false) != OGS_OK) {
+        ogs_dbi_sqlite_final();
+        return OGS_ERROR;
+    }
 
     if (!open_and_recover_sqn_wal()) {
         ogs_error("SQN WAL recovery failed for '%s.sqn'", g_sqlite_ctx.db_path);
+        ogs_dbi_sqlite_final();
         return OGS_ERROR;
     }
 
@@ -1293,7 +1767,8 @@ void ogs_dbi_sqlite_final(void)
 {
     int i;
 
-    if (!g_sqlite_ctx.enabled && !g_sqlite_ctx.has_master_key)
+    if (!g_sqlite_ctx.enabled && !g_sqlite_ctx.has_master_key &&
+            !g_sqlite_ctx.mutexes_initialized)
         return;
 
     if (g_sqlite_ctx.sync_thread) {
@@ -1302,20 +1777,26 @@ void ogs_dbi_sqlite_final(void)
         g_sqlite_ctx.sync_thread = NULL;
     }
 
-    lock_all_shards();
-    clear_all_shards_locked();
-    unlock_all_shards();
+    if (g_sqlite_ctx.mutexes_initialized) {
+        lock_all_shards();
+        clear_all_shards_locked();
+        unlock_all_shards();
 
-    ogs_thread_mutex_lock(&g_sqlite_ctx.wal_mutex);
-    if (g_sqlite_ctx.sqn_fd >= 0) {
+        ogs_thread_mutex_lock(&g_sqlite_ctx.wal_mutex);
+        if (g_sqlite_ctx.sqn_fd >= 0) {
+            close(g_sqlite_ctx.sqn_fd);
+            g_sqlite_ctx.sqn_fd = -1;
+        }
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
+
+        ogs_thread_mutex_destroy(&g_sqlite_ctx.wal_mutex);
+        ogs_thread_mutex_destroy(&g_sqlite_ctx.sync_lock);
+        for (i = 0; i < OGS_SQLITE_NUM_SHARDS; i++) {
+            ogs_thread_mutex_destroy(&g_sqlite_ctx.shards[i].mutex);
+        }
+    } else if (g_sqlite_ctx.sqn_fd >= 0) {
         close(g_sqlite_ctx.sqn_fd);
         g_sqlite_ctx.sqn_fd = -1;
-    }
-    ogs_thread_mutex_unlock(&g_sqlite_ctx.wal_mutex);
-
-    ogs_thread_mutex_destroy(&g_sqlite_ctx.wal_mutex);
-    for (i = 0; i < OGS_SQLITE_NUM_SHARDS; i++) {
-        ogs_thread_mutex_destroy(&g_sqlite_ctx.shards[i].mutex);
     }
 
     secure_zero(g_sqlite_ctx.master_key, sizeof(g_sqlite_ctx.master_key));
@@ -1326,18 +1807,27 @@ void ogs_dbi_sqlite_final(void)
 int ogs_dbi_sqlite_sync(bool force)
 {
     ogs_time_t now;
+    uint64_t cur_sig;
 
     if (!g_sqlite_ctx.enabled)
         return OGS_ERROR;
 
-    now = ogs_get_monotonic_time();
-    if (!force && (now - g_sqlite_ctx.last_sync_time) <
-            OGS_SQLITE_SYNC_INTERVAL_US)
-        return OGS_OK;
-
-    g_sqlite_ctx.last_sync_time = now;
-    if (!force && db_signature() == g_sqlite_ctx.last_sig)
-        return OGS_OK;
+    ogs_thread_mutex_lock(&g_sqlite_ctx.sync_lock);
+    if (!force) {
+        now = ogs_get_monotonic_time();
+        if ((now - g_sqlite_ctx.last_sync_time) <
+                OGS_SQLITE_SYNC_INTERVAL_US) {
+            ogs_thread_mutex_unlock(&g_sqlite_ctx.sync_lock);
+            return OGS_OK;
+        }
+        cur_sig = db_signature();
+        if (cur_sig == g_sqlite_ctx.last_sig) {
+            g_sqlite_ctx.last_sync_time = now;
+            ogs_thread_mutex_unlock(&g_sqlite_ctx.sync_lock);
+            return OGS_OK;
+        }
+    }
+    ogs_thread_mutex_unlock(&g_sqlite_ctx.sync_lock);
 
     return reload_subscribers_from_sqlite(true);
 }
@@ -1363,6 +1853,12 @@ int ogs_dbi_sqlite_auth_info(const char *supi, ogs_dbi_auth_info_t *auth_info)
     sub = find_sub_in_shard_locked(sidx, imsi_u64);
     if (!sub || !sub->enabled) {
         ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+        return OGS_ERROR;
+    }
+    if (sub->use_xor) {
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+        ogs_error("XOR auth not supported by Milenage vector generator for [%s]",
+                supi);
         return OGS_ERROR;
     }
 
@@ -1445,7 +1941,7 @@ static int persist_runtime_text(
     char sql[128];
     int rc;
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return OGS_ERROR;
 
     ogs_snprintf(sql, sizeof(sql),
@@ -1524,7 +2020,7 @@ int ogs_dbi_sqlite_update_mme(
     ogs_cpystrn(imsi_bcd, sub->imsi, sizeof(imsi_bcd));
     ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return OGS_ERROR;
     rc = sqlite3_prepare_v2(db,
             "UPDATE subscribers SET mme_host=?1, mme_realm=?2, purge_flag=?3 "
@@ -1552,13 +2048,13 @@ typedef struct sqlite_slice_row_s {
 
 typedef struct sqlite_session_row_s {
     char dnn[64];
-    uint16_t qci;
-    uint8_t arp_priority;
-    uint8_t arp_preempt_cap;
-    uint8_t arp_preempt_vuln;
+    int qci;
+    int arp_priority;
+    int arp_preempt_cap;
+    int arp_preempt_vuln;
     uint32_t ambr_ul_kbps;
     uint32_t ambr_dl_kbps;
-    uint8_t session_type;
+    int session_type;
     char ip_alloc[96];
 } sqlite_session_row_t;
 
@@ -1576,30 +2072,43 @@ static void fill_s_nssai(ogs_s_nssai_t *s_nssai, uint8_t sst, const char *sd)
         s_nssai->sd.v = OGS_S_NSSAI_NO_SD_VALUE;
 }
 
-static bool slice_sd_matches(const char *sub_sd, const ogs_s_nssai_t *req)
+static ogs_uint24_t slice_row_sd(const sqlite_slice_row_t *row)
 {
     ogs_uint24_t sd;
 
-    if (!req)
-        return true;
     sd.v = OGS_S_NSSAI_NO_SD_VALUE;
-    if (sub_sd && sub_sd[0])
-        sd = ogs_s_nssai_sd_from_string(sub_sd);
-    if (req->sd.v != OGS_S_NSSAI_NO_SD_VALUE &&
-            sd.v != OGS_S_NSSAI_NO_SD_VALUE &&
-            req->sd.v != sd.v)
-        return false;
-    return true;
+    if (row && row->sd[0])
+        sd = ogs_s_nssai_sd_from_string(row->sd);
+    return sd;
 }
 
-static bool slice_row_matches(
-        const sqlite_slice_row_t *row, const ogs_s_nssai_t *s_nssai)
+static uint8_t clamp_qci_u8(int qci, uint8_t fallback)
 {
-    if (!s_nssai)
-        return true;
-    if (s_nssai->sst != (row->sst ? row->sst : 1))
-        return false;
-    return slice_sd_matches(row->sd, s_nssai);
+    if (qci >= 1 && qci <= 255)
+        return (uint8_t)qci;
+    if (qci > 255)
+        return 255;
+    return fallback ? fallback : 9;
+}
+
+static uint8_t clamp_arp_priority(int prio, uint8_t fallback)
+{
+    if (prio >= 1 && prio <= 15)
+        return (uint8_t)prio;
+    if (prio > 15)
+        return 15;
+    return (fallback >= 1 && fallback <= 15) ? fallback : 8;
+}
+
+static uint8_t clamp_arp_preempt(int val, uint8_t fallback)
+{
+    if (val == OGS_5GC_PRE_EMPTION_DISABLED ||
+            val == OGS_5GC_PRE_EMPTION_ENABLED)
+        return (uint8_t)val;
+    if (fallback == OGS_5GC_PRE_EMPTION_DISABLED ||
+            fallback == OGS_5GC_PRE_EMPTION_ENABLED)
+        return fallback;
+    return OGS_5GC_PRE_EMPTION_DISABLED;
 }
 
 static void populate_session_entry(
@@ -1607,11 +2116,13 @@ static void populate_session_entry(
         uint64_t ul_bps, uint64_t dl_bps, const ogs_sqlite_sub_t *sub,
         bool is_ims)
 {
+    uint8_t valid_qci = qci ? qci : 9;
+
     memset(sess, 0, sizeof(*sess));
     sess->name = ogs_strdup(dnn_name);
     ogs_assert(sess->name);
     sess->session_type = OGS_PDU_SESSION_TYPE_IPV4V6;
-    sess->qos.index = is_ims ? 5 : qci;
+    sess->qos.index = is_ims ? 5 : valid_qci;
     sess->qos.arp.priority_level = is_ims ? 1 : 8;
     sess->qos.arp.pre_emption_capability =
         is_ims ? OGS_5GC_PRE_EMPTION_ENABLED : OGS_5GC_PRE_EMPTION_DISABLED;
@@ -1642,21 +2153,32 @@ static void populate_session_from_row(
 {
     ogs_sqlite_sub_t ip_sub;
     bool is_ims = (ogs_strcasecmp(row->dnn, "ims") == 0);
+    bool ims_generic_defaults = (is_ims &&
+            row->qci == 9 &&
+            row->arp_priority == 8 &&
+            row->arp_preempt_cap == 1);
+    uint8_t base_qci = (sub && sub->qci >= 1 && sub->qci <= 255) ?
+        (uint8_t)sub->qci : 9;
     uint64_t ul_bps = kbps_to_bps(row->ambr_ul_kbps, fallback_ul);
     uint64_t dl_bps = kbps_to_bps(row->ambr_dl_kbps, fallback_dl);
 
-    populate_session_entry(sess, row->dnn, (uint8_t)row->qci,
+    populate_session_entry(sess, row->dnn, base_qci,
             ul_bps, dl_bps, NULL, is_ims);
-    if (row->qci)
-        sess->qos.index = (uint8_t)row->qci;
-    if (row->arp_priority)
-        sess->qos.arp.priority_level = row->arp_priority;
-    if (row->arp_preempt_cap)
-        sess->qos.arp.pre_emption_capability = row->arp_preempt_cap;
-    if (row->arp_preempt_vuln)
-        sess->qos.arp.pre_emption_vulnerability = row->arp_preempt_vuln;
-    if (row->session_type)
-        sess->session_type = row->session_type;
+
+    if (!ims_generic_defaults) {
+        sess->qos.index = clamp_qci_u8(row->qci, sess->qos.index);
+        sess->qos.arp.priority_level = clamp_arp_priority(
+                row->arp_priority, sess->qos.arp.priority_level);
+        sess->qos.arp.pre_emption_capability = clamp_arp_preempt(
+                row->arp_preempt_cap, sess->qos.arp.pre_emption_capability);
+        sess->qos.arp.pre_emption_vulnerability = clamp_arp_preempt(
+                row->arp_preempt_vuln, sess->qos.arp.pre_emption_vulnerability);
+    }
+
+    if (row->session_type >= OGS_PDU_SESSION_TYPE_IPV4 &&
+            row->session_type <= OGS_PDU_SESSION_TYPE_ETHERNET) {
+        sess->session_type = (uint8_t)row->session_type;
+    }
 
     memset(&ip_sub, 0, sizeof(ip_sub));
     if (row->ip_alloc[0] && strcmp(row->ip_alloc, "dynamic") != 0)
@@ -1673,13 +2195,26 @@ static void populate_session_from_row(
             sess->ue_ip.ipv6 = true;
             memcpy(sess->ue_ip.addr6, ip_sub.static_v6_addr, OGS_IPV6_LEN);
         }
-        if (!row->session_type) {
+        if (row->session_type <= 0) {
             if (ip_sub.has_static_v4 && !ip_sub.has_static_v6)
                 sess->session_type = OGS_PDU_SESSION_TYPE_IPV4;
             else if (!ip_sub.has_static_v4 && ip_sub.has_static_v6)
                 sess->session_type = OGS_PDU_SESSION_TYPE_IPV6;
         }
     }
+}
+
+static bool slice_list_contains(
+        const sqlite_slice_row_t *rows, int count, uint8_t sst, const char *sd)
+{
+    int i;
+    const char *norm_sd = sd ? sd : "";
+
+    for (i = 0; i < count; i++) {
+        if (rows[i].sst == sst && ogs_strcasecmp(rows[i].sd, norm_sd) == 0)
+            return true;
+    }
+    return false;
 }
 
 static int load_subscriber_slices(
@@ -1694,35 +2229,68 @@ static int load_subscriber_slices(
 
     memset(&flat, 0, sizeof(flat));
     flat.sst = sub->slice_sst ? sub->slice_sst : 1;
-    ogs_cpystrn(flat.sd, sub->slice_sd, sizeof(flat.sd));
+    lowercase_copy(flat.sd, sub->slice_sd, sizeof(flat.sd));
     flat.is_default = true;
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db)) {
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db)) {
         rows[0] = flat;
         return 1;
     }
+
     if (sqlite3_prepare_v2(db,
-            "SELECT sst, sd, is_default FROM subscriber_slices "
-            "WHERE imsi=?1 ORDER BY is_default DESC, sst, sd;",
-            -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_close(db);
-        rows[0] = flat;
-        return 1;
+            "SELECT sst, lower(sd), is_default FROM subscriber_slices "
+            "WHERE imsi=?1 ORDER BY is_default DESC, sst, lower(sd);",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW && n < max_rows) {
+            int sst_val = sqlite3_column_int(stmt, 0);
+            const char *sd = (const char *)sqlite3_column_text(stmt, 1);
+            bool is_def = sqlite3_column_int(stmt, 2) ? true : false;
+            uint8_t sst = (sst_val > 0 && sst_val <= 255) ?
+                (uint8_t)sst_val : 1;
+
+            if (slice_list_contains(rows, n, sst, sd))
+                continue;
+            memset(&rows[n], 0, sizeof(rows[n]));
+            rows[n].sst = sst;
+            lowercase_copy(rows[n].sd, sd, sizeof(rows[n].sd));
+            rows[n].is_default = is_def;
+            if (is_def)
+                have_default = true;
+            n++;
+        }
+        sqlite3_finalize(stmt);
+        stmt = NULL;
     }
-    sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(stmt) == SQLITE_ROW && n < max_rows) {
-        const char *sd = (const char *)sqlite3_column_text(stmt, 1);
-        memset(&rows[n], 0, sizeof(rows[n]));
-        rows[n].sst = (uint8_t)sqlite3_column_int(stmt, 0);
-        if (!rows[n].sst)
-            rows[n].sst = 1;
-        ogs_cpystrn(rows[n].sd, sd ? sd : "", sizeof(rows[n].sd));
-        rows[n].is_default = sqlite3_column_int(stmt, 2) ? true : false;
-        if (rows[n].is_default)
-            have_default = true;
-        n++;
+
+    /*
+     * Also include any distinct (sst, lower(sd)) present in subscriber_sessions
+     * so orphan session rows without a matching subscriber_slices entry remain
+     * visible to 5G UDR/PCF and 4G PCRF.
+     */
+    if (n < max_rows && sqlite3_prepare_v2(db,
+            "SELECT DISTINCT sst, lower(sd) FROM subscriber_sessions "
+            "WHERE imsi=?1 ORDER BY sst, lower(sd);",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW && n < max_rows) {
+            int sst_val = sqlite3_column_int(stmt, 0);
+            const char *sd = (const char *)sqlite3_column_text(stmt, 1);
+            uint8_t sst = (sst_val > 0 && sst_val <= 255) ?
+                (uint8_t)sst_val : 1;
+
+            if (slice_list_contains(rows, n, sst, sd))
+                continue;
+            memset(&rows[n], 0, sizeof(rows[n]));
+            rows[n].sst = sst;
+            lowercase_copy(rows[n].sd, sd, sizeof(rows[n].sd));
+            rows[n].is_default = false;
+            n++;
+        }
+        sqlite3_finalize(stmt);
+        stmt = NULL;
     }
-    sqlite3_finalize(stmt);
+
     sqlite3_close(db);
 
     if (n == 0) {
@@ -1750,6 +2318,26 @@ static int load_subscriber_slices(
     return n;
 }
 
+static void read_session_row_from_stmt(
+        sqlite3_stmt *stmt, sqlite_session_row_t *out)
+{
+    const char *dnn = (const char *)sqlite3_column_text(stmt, 0);
+    const char *ip = (const char *)sqlite3_column_text(stmt, 8);
+    int ul_val = sqlite3_column_int(stmt, 5);
+    int dl_val = sqlite3_column_int(stmt, 6);
+
+    memset(out, 0, sizeof(*out));
+    ogs_cpystrn(out->dnn, dnn ? dnn : "", sizeof(out->dnn));
+    out->qci = sqlite3_column_int(stmt, 1);
+    out->arp_priority = sqlite3_column_int(stmt, 2);
+    out->arp_preempt_cap = sqlite3_column_int(stmt, 3);
+    out->arp_preempt_vuln = sqlite3_column_int(stmt, 4);
+    out->ambr_ul_kbps = (ul_val > 0) ? (uint32_t)ul_val : 0;
+    out->ambr_dl_kbps = (dl_val > 0) ? (uint32_t)dl_val : 0;
+    out->session_type = sqlite3_column_int(stmt, 7);
+    ogs_cpystrn(out->ip_alloc, ip ? ip : "", sizeof(out->ip_alloc));
+}
+
 static int load_slice_sessions(
         const char *imsi, const sqlite_slice_row_t *slice,
         sqlite_session_row_t *rows, int max_rows)
@@ -1758,12 +2346,13 @@ static int load_slice_sessions(
     sqlite3_stmt *stmt = NULL;
     int n = 0;
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return 0;
     if (sqlite3_prepare_v2(db,
             "SELECT dnn, qci, arp_priority, arp_preempt_cap, arp_preempt_vuln, "
             "ambr_ul_kbps, ambr_dl_kbps, session_type, ip_alloc "
-            "FROM subscriber_sessions WHERE imsi=?1 AND sst=?2 AND sd=?3 "
+            "FROM subscriber_sessions "
+            "WHERE imsi=?1 AND sst=?2 AND lower(sd)=lower(?3) "
             "ORDER BY dnn;",
             -1, &stmt, NULL) != SQLITE_OK) {
         sqlite3_close(db);
@@ -1773,24 +2362,49 @@ static int load_slice_sessions(
     sqlite3_bind_int(stmt, 2, slice->sst);
     sqlite3_bind_text(stmt, 3, slice->sd, -1, SQLITE_TRANSIENT);
     while (sqlite3_step(stmt) == SQLITE_ROW && n < max_rows) {
-        const char *dnn = (const char *)sqlite3_column_text(stmt, 0);
-        const char *ip = (const char *)sqlite3_column_text(stmt, 8);
-        memset(&rows[n], 0, sizeof(rows[n]));
-        ogs_cpystrn(rows[n].dnn, dnn ? dnn : "", sizeof(rows[n].dnn));
-        rows[n].qci = (uint16_t)sqlite3_column_int(stmt, 1);
-        rows[n].arp_priority = (uint8_t)sqlite3_column_int(stmt, 2);
-        rows[n].arp_preempt_cap = (uint8_t)sqlite3_column_int(stmt, 3);
-        rows[n].arp_preempt_vuln = (uint8_t)sqlite3_column_int(stmt, 4);
-        rows[n].ambr_ul_kbps = (uint32_t)sqlite3_column_int(stmt, 5);
-        rows[n].ambr_dl_kbps = (uint32_t)sqlite3_column_int(stmt, 6);
-        rows[n].session_type = (uint8_t)sqlite3_column_int(stmt, 7);
-        ogs_cpystrn(rows[n].ip_alloc, ip ? ip : "", sizeof(rows[n].ip_alloc));
+        read_session_row_from_stmt(stmt, &rows[n]);
         if (rows[n].dnn[0])
             n++;
     }
     sqlite3_finalize(stmt);
     sqlite3_close(db);
     return n;
+}
+
+static bool find_slice_session_by_dnn(
+        const char *imsi, const sqlite_slice_row_t *slice,
+        const char *dnn, sqlite_session_row_t *out_row)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    bool found = false;
+
+    if (!dnn || !dnn[0] || !out_row)
+        return false;
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
+        return false;
+    if (sqlite3_prepare_v2(db,
+            "SELECT dnn, qci, arp_priority, arp_preempt_cap, arp_preempt_vuln, "
+            "ambr_ul_kbps, ambr_dl_kbps, session_type, ip_alloc "
+            "FROM subscriber_sessions "
+            "WHERE imsi=?1 AND sst=?2 AND lower(sd)=lower(?3) "
+            "AND lower(dnn)=lower(?4) LIMIT 1;",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, slice->sst);
+    sqlite3_bind_text(stmt, 3, slice->sd, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, dnn, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        read_session_row_from_stmt(stmt, out_row);
+        if (out_row->dnn[0])
+            found = true;
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return found;
 }
 
 static void fill_fallback_slice_sessions(
@@ -1835,29 +2449,68 @@ static void fill_fallback_slice_sessions(
     }
 }
 
-static bool sqlite_child_dnn_allowed(const char *imsi, const char *dnn)
+/*
+ * Check subscriber_sessions for APN authorization in a single query:
+ *   - sets *has_any_sessions = true if any non-empty DNN row exists for imsi
+ *   - sets first_dnn to the first DNN ordered by rowid, dnn
+ *   - if requested_apn is non-empty, sets *req_found and matched_dnn
+ *   - if preferred_apn is non-empty, sets *pref_found and pref_dnn
+ */
+static void inspect_subscriber_session_dnns(
+        const char *imsi, const char *requested_apn, const char *preferred_apn,
+        bool *has_any_sessions,
+        bool *req_found, char *matched_dnn, size_t matched_dnn_len,
+        bool *pref_found, char *pref_dnn, size_t pref_dnn_len,
+        char *first_dnn, size_t first_dnn_len)
 {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
-    bool found = false;
 
-    if (!dnn || !dnn[0])
-        return false;
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
-        return false;
+    *has_any_sessions = false;
+    *req_found = false;
+    *pref_found = false;
+    if (matched_dnn && matched_dnn_len > 0)
+        matched_dnn[0] = '\0';
+    if (pref_dnn && pref_dnn_len > 0)
+        pref_dnn[0] = '\0';
+    if (first_dnn && first_dnn_len > 0)
+        first_dnn[0] = '\0';
+
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
+        return;
+
     if (sqlite3_prepare_v2(db,
-            "SELECT 1 FROM subscriber_sessions "
-            "WHERE imsi=?1 AND lower(dnn)=lower(?2) LIMIT 1;",
+            "SELECT dnn FROM subscriber_sessions "
+            "WHERE imsi=?1 AND dnn != '' ORDER BY rowid, dnn;",
             -1, &stmt, NULL) != SQLITE_OK) {
         sqlite3_close(db);
-        return false;
+        return;
     }
     sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, dnn, -1, SQLITE_TRANSIENT);
-    found = (sqlite3_step(stmt) == SQLITE_ROW);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *d = (const char *)sqlite3_column_text(stmt, 0);
+        if (!d || !d[0])
+            continue;
+        if (!(*has_any_sessions)) {
+            *has_any_sessions = true;
+            if (first_dnn && first_dnn_len > 0)
+                ogs_cpystrn(first_dnn, d, first_dnn_len);
+        }
+        if (!(*req_found) && requested_apn && requested_apn[0] &&
+                ogs_strcasecmp(d, requested_apn) == 0) {
+            *req_found = true;
+            if (matched_dnn && matched_dnn_len > 0)
+                ogs_cpystrn(matched_dnn, d, matched_dnn_len);
+        }
+        if (!(*pref_found) && preferred_apn && preferred_apn[0] &&
+                ogs_strcasecmp(d, preferred_apn) == 0) {
+            *pref_found = true;
+            if (pref_dnn && pref_dnn_len > 0)
+                ogs_cpystrn(pref_dnn, d, pref_dnn_len);
+        }
+    }
     sqlite3_finalize(stmt);
     sqlite3_close(db);
-    return found;
 }
 
 static int load_pcc_rules(
@@ -1867,14 +2520,21 @@ static int load_pcc_rules(
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     int n = 0;
+    uint8_t sess_qci = session_data->session.qos.index ?
+        session_data->session.qos.index : 9;
+    uint8_t sess_prio = session_data->session.qos.arp.priority_level;
+    uint8_t sess_cap = session_data->session.qos.arp.pre_emption_capability;
+    uint8_t sess_vuln = session_data->session.qos.arp.pre_emption_vulnerability;
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return 0;
     if (sqlite3_prepare_v2(db,
             "SELECT rule_id, qci, precedence, flow, flow_direction, "
-            "mbr_ul_kbps, mbr_dl_kbps, gbr_ul_kbps, gbr_dl_kbps "
+            "mbr_ul_kbps, mbr_dl_kbps, gbr_ul_kbps, gbr_dl_kbps, "
+            "arp_priority, arp_preempt_cap, arp_preempt_vuln "
             "FROM subscriber_pcc_rules "
-            "WHERE imsi=?1 AND sst=?2 AND sd=?3 AND lower(dnn)=lower(?4) "
+            "WHERE imsi=?1 AND sst=?2 AND lower(sd)=lower(?3) "
+            "AND lower(dnn)=lower(?4) "
             "ORDER BY precedence, rule_id;",
             -1, &stmt, NULL) != SQLITE_OK) {
         sqlite3_close(db);
@@ -1886,31 +2546,58 @@ static int load_pcc_rules(
     sqlite3_bind_text(stmt, 4, dnn, -1, SQLITE_TRANSIENT);
     while (sqlite3_step(stmt) == SQLITE_ROW &&
             n < OGS_MAX_NUM_OF_PCC_RULE) {
-        ogs_pcc_rule_t *rule = &session_data->pcc_rule[n];
+        ogs_pcc_rule_t *rule;
         const char *rule_id = (const char *)sqlite3_column_text(stmt, 0);
+        int qci = sqlite3_column_int(stmt, 1);
+        int prec = sqlite3_column_int(stmt, 2);
         const char *flow = (const char *)sqlite3_column_text(stmt, 3);
         int dir = sqlite3_column_int(stmt, 4);
+        int mbr_ul = sqlite3_column_int(stmt, 5);
+        int mbr_dl = sqlite3_column_int(stmt, 6);
+        int gbr_ul = sqlite3_column_int(stmt, 7);
+        int gbr_dl = sqlite3_column_int(stmt, 8);
+        int arp_prio = sqlite3_column_int(stmt, 9);
+        int arp_cap = sqlite3_column_int(stmt, 10);
+        int arp_vuln = sqlite3_column_int(stmt, 11);
 
+        if (!rule_id || !rule_id[0])
+            continue;
+
+        rule = &session_data->pcc_rule[n];
         memset(rule, 0, sizeof(*rule));
         rule->type = OGS_PCC_RULE_TYPE_INSTALL;
-        if (rule_id && rule_id[0]) {
-            rule->id = ogs_strdup(rule_id);
-            rule->name = ogs_strdup(rule_id);
-        }
-        rule->qos.index = (uint8_t)sqlite3_column_int(stmt, 1);
-        rule->precedence = (uint32_t)sqlite3_column_int(stmt, 2);
+        rule->id = ogs_strdup(rule_id);
+        rule->name = ogs_strdup(rule_id);
+        ogs_assert(rule->id);
+        ogs_assert(rule->name);
+
+        rule->qos.index = (qci >= 1 && qci <= 255) ? (uint8_t)qci : sess_qci;
+        rule->qos.arp.priority_level = clamp_arp_priority(arp_prio, sess_prio);
+        rule->qos.arp.pre_emption_capability =
+            clamp_arp_preempt(arp_cap, sess_cap);
+        rule->qos.arp.pre_emption_vulnerability =
+            clamp_arp_preempt(arp_vuln, sess_vuln);
+
+        rule->precedence = (prec > 0) ? (uint32_t)prec : (uint32_t)(n + 1);
         rule->qos.mbr.uplink =
-            kbps_to_bps((uint32_t)sqlite3_column_int(stmt, 5), 0);
+            kbps_to_bps((mbr_ul > 0) ? (uint32_t)mbr_ul : 0, 0);
         rule->qos.mbr.downlink =
-            kbps_to_bps((uint32_t)sqlite3_column_int(stmt, 6), 0);
+            kbps_to_bps((mbr_dl > 0) ? (uint32_t)mbr_dl : 0, 0);
         rule->qos.gbr.uplink =
-            kbps_to_bps((uint32_t)sqlite3_column_int(stmt, 7), 0);
+            kbps_to_bps((gbr_ul > 0) ? (uint32_t)gbr_ul : 0, 0);
         rule->qos.gbr.downlink =
-            kbps_to_bps((uint32_t)sqlite3_column_int(stmt, 8), 0);
+            kbps_to_bps((gbr_dl > 0) ? (uint32_t)gbr_dl : 0, 0);
+
         if (flow && flow[0]) {
-            rule->flow[0].direction = dir ? (uint8_t)dir :
-                OGS_FLOW_BIDIRECTIONAL;
+            if (dir == OGS_FLOW_DOWNLINK_ONLY ||
+                dir == OGS_FLOW_UPLINK_ONLY ||
+                dir == OGS_FLOW_BIDIRECTIONAL) {
+                rule->flow[0].direction = (uint8_t)dir;
+            } else {
+                rule->flow[0].direction = OGS_FLOW_BIDIRECTIONAL;
+            }
             rule->flow[0].description = ogs_strdup(flow);
+            ogs_assert(rule->flow[0].description);
             rule->num_of_flow = 1;
         }
         n++;
@@ -1921,13 +2608,28 @@ static int load_pcc_rules(
     return n;
 }
 
+static bool has_xml_metachar(const char *s)
+{
+    const char *p;
+
+    if (!s)
+        return false;
+    for (p = s; *p; p++) {
+        if (*p == '<' || *p == '>' || *p == '&' ||
+            *p == '"' || *p == '\'' ||
+            (unsigned char)*p < 0x20)
+            return true;
+    }
+    return false;
+}
+
 static void load_ifc_rows(const char *imsi, ogs_ims_data_t *ims_data)
 {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     int n = 0;
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return;
     if (sqlite3_prepare_v2(db,
             "SELECT priority, server_name, default_handling, method "
@@ -1938,23 +2640,28 @@ static void load_ifc_rows(const char *imsi, ogs_ims_data_t *ims_data)
     }
     sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
     while (sqlite3_step(stmt) == SQLITE_ROW && n < OGS_MAX_NUM_OF_IFC) {
-        ogs_ifc_t *ifc = &ims_data->ifc[n];
+        ogs_ifc_t *ifc;
         const char *server = (const char *)sqlite3_column_text(stmt, 1);
         const char *method = (const char *)sqlite3_column_text(stmt, 3);
 
+        if (!server || !server[0] || !method || !method[0])
+            continue;
+        if (has_xml_metachar(server) || has_xml_metachar(method)) {
+            ogs_warn("Skipping IFC row with XML metacharacters for IMSI [%s]",
+                    imsi);
+            continue;
+        }
+
+        ifc = &ims_data->ifc[n];
         memset(ifc, 0, sizeof(*ifc));
         ifc->priority = sqlite3_column_int(stmt, 0);
-        if (server && server[0])
-            ifc->application_server.server_name = ogs_strdup(server);
+        ifc->application_server.server_name = ogs_strdup(server);
         ifc->application_server.default_handling = sqlite3_column_int(stmt, 2);
-        if (method && method[0]) {
-            ifc->trigger_point.num_of_spt = 1;
-            ifc->trigger_point.condition_type_cnf =
-                OGS_DISJUNCTIVE_NORMAL_FORMAT;
-            ifc->trigger_point.spt[0].type = OGS_SPT_HAS_METHOD;
-            ifc->trigger_point.spt[0].method = ogs_strdup(method);
-            ifc->trigger_point.spt[0].group = 0;
-        }
+        ifc->trigger_point.num_of_spt = 1;
+        ifc->trigger_point.condition_type_cnf = OGS_DISJUNCTIVE_NORMAL_FORMAT;
+        ifc->trigger_point.spt[0].type = OGS_SPT_HAS_METHOD;
+        ifc->trigger_point.spt[0].method = ogs_strdup(method);
+        ifc->trigger_point.spt[0].group = 0;
         n++;
     }
     sqlite3_finalize(stmt);
@@ -1962,7 +2669,7 @@ static void load_ifc_rows(const char *imsi, ogs_ims_data_t *ims_data)
     ims_data->num_of_ifc = n;
 }
 
-static void delete_subscriber_children(sqlite3 *db, const char *imsi)
+static bool delete_subscriber_children(sqlite3 *db, const char *imsi)
 {
     sqlite3_stmt *stmt = NULL;
     const char *sqls[] = {
@@ -1971,16 +2678,19 @@ static void delete_subscriber_children(sqlite3 *db, const char *imsi)
         "DELETE FROM subscriber_pcc_rules WHERE imsi=?1;",
         "DELETE FROM subscriber_ifc WHERE imsi=?1;",
     };
-    int i;
+    int i, rc;
 
     for (i = 0; i < 4; i++) {
         if (sqlite3_prepare_v2(db, sqls[i], -1, &stmt, NULL) != SQLITE_OK)
-            continue;
+            return false;
         sqlite3_bind_text(stmt, 1, imsi, -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
+        rc = sqlite3_step(stmt);
         sqlite3_finalize(stmt);
         stmt = NULL;
+        if (rc != SQLITE_DONE)
+            return false;
     }
+    return true;
 }
 
 int ogs_dbi_sqlite_subscription_data(
@@ -1993,10 +2703,13 @@ int ogs_dbi_sqlite_subscription_data(
     ogs_sqlite_sub_t snap;
     sqlite_slice_row_t slices[OGS_MAX_NUM_OF_SLICE];
     sqlite_session_row_t sessions[OGS_MAX_NUM_OF_SESS];
+    char clean_msisdn[OGS_MAX_MSISDN_BCD_LEN + 1];
     int num_slices, num_sessions, i, j;
 
     ogs_assert(supi);
     ogs_assert(subscription_data);
+
+    memset(subscription_data, 0, sizeof(*subscription_data));
 
     ogs_dbi_sqlite_sync(false);
 
@@ -2007,30 +2720,37 @@ int ogs_dbi_sqlite_subscription_data(
     sidx = shard_for_imsi_u64(imsi_u64);
     ogs_thread_mutex_lock(&g_sqlite_ctx.shards[sidx].mutex);
     sub = find_sub_in_shard_locked(sidx, imsi_u64);
-    if (!sub) {
+    if (!sub || !sub->enabled) {
         ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
         return OGS_ERROR;
     }
     snap = *sub;
     ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
 
-    memset(subscription_data, 0, sizeof(*subscription_data));
     subscription_data->imsi = ogs_strdup(snap.imsi);
     ogs_assert(subscription_data->imsi);
 
-    if (snap.msisdn[0]) {
-        ogs_cpystrn(subscription_data->msisdn[0].bcd, snap.msisdn,
+    sanitize_msisdn_bcd(snap.msisdn, clean_msisdn, sizeof(clean_msisdn));
+    if (clean_msisdn[0]) {
+        ogs_cpystrn(subscription_data->msisdn[0].bcd, clean_msisdn,
                 OGS_MAX_MSISDN_BCD_LEN + 1);
         ogs_bcd_to_buffer(subscription_data->msisdn[0].bcd,
                 subscription_data->msisdn[0].buf,
                 &subscription_data->msisdn[0].len);
         subscription_data->num_of_msisdn = 1;
     }
+    if (subscription_data->num_of_msisdn == 1 && snap.msisdn2[0]) {
+        ogs_cpystrn(subscription_data->msisdn[1].bcd, snap.msisdn2,
+                OGS_MAX_MSISDN_BCD_LEN + 1);
+        ogs_bcd_to_buffer(subscription_data->msisdn[1].bcd,
+                subscription_data->msisdn[1].buf, &subscription_data->msisdn[1].len);
+        subscription_data->num_of_msisdn = 2;
+    }
 
-    subscription_data->subscriber_status = snap.enabled ? 0 : 1;
-    subscription_data->operator_determined_barring = snap.enabled ? 0 : 1;
+    subscription_data->subscriber_status = 0;
+    subscription_data->operator_determined_barring = 0;
     subscription_data->access_restriction_data = 32;
-    subscription_data->network_access_mode = 2; /* PACKET_ONLY */
+    /* Packet only unless the subscriber is provisioned for CSFB */
     subscription_data->subscribed_rau_tau_timer = 12;
 
     ul_bps = snap.ambr_ul_kbps ?
@@ -2068,6 +2788,68 @@ int ogs_dbi_sqlite_subscription_data(
     return OGS_OK;
 }
 
+static bool match_dnn_on_slice(
+        const ogs_sqlite_sub_t *snap, const sqlite_slice_row_t *slice,
+        const char *dnn, uint64_t ul_bps, uint64_t dl_bps,
+        bool require_explicit_session_row,
+        bool *slice_had_sessions,
+        ogs_session_data_t *session_data)
+{
+    sqlite_session_row_t sessions[OGS_SQLITE_MAX_APNS];
+    sqlite_session_row_t direct_row;
+    int num_sessions, i;
+    bool allowed = false, is_ims;
+
+    if (slice_had_sessions)
+        *slice_had_sessions = false;
+
+    num_sessions = load_slice_sessions(
+            snap->imsi, slice, sessions, OGS_SQLITE_MAX_APNS);
+    if (num_sessions > 0) {
+        if (slice_had_sessions)
+            *slice_had_sessions = true;
+        for (i = 0; i < num_sessions; i++) {
+            if (ogs_strcasecmp(sessions[i].dnn, dnn) == 0) {
+                populate_session_from_row(
+                        &session_data->session, &sessions[i],
+                        ul_bps, dl_bps, snap);
+                return true;
+            }
+        }
+        if (num_sessions == OGS_SQLITE_MAX_APNS &&
+                find_slice_session_by_dnn(
+                    snap->imsi, slice, dnn, &direct_row)) {
+            populate_session_from_row(
+                    &session_data->session, &direct_row,
+                    ul_bps, dl_bps, snap);
+            return true;
+        }
+        return false;
+    }
+
+    if (require_explicit_session_row)
+        return false;
+
+    if (snap->num_allowed_apns == 0) {
+        allowed = true;
+    } else {
+        for (i = 0; i < snap->num_allowed_apns; i++) {
+            if (ogs_strcasecmp(snap->allowed_apns[i], dnn) == 0) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if (!allowed)
+        return false;
+
+    is_ims = (ogs_strcasecmp(dnn, "ims") == 0);
+    populate_session_entry(
+            &session_data->session, dnn, (uint8_t)snap->qci,
+            ul_bps, dl_bps, snap, is_ims);
+    return true;
+}
+
 int ogs_dbi_sqlite_session_data(
         const char *supi, const ogs_s_nssai_t *s_nssai, const char *dnn,
         ogs_session_data_t *session_data)
@@ -2077,15 +2859,16 @@ int ogs_dbi_sqlite_session_data(
     size_t sidx;
     ogs_sqlite_sub_t *sub;
     ogs_sqlite_sub_t snap;
-    sqlite_slice_row_t slices[OGS_MAX_NUM_OF_SLICE];
-    sqlite_session_row_t sessions[OGS_MAX_NUM_OF_SESS];
+    sqlite_slice_row_t slices[OGS_SQLITE_MAX_SLICE_ROWS];
     sqlite_slice_row_t *matched = NULL;
-    bool allowed = false, is_ims;
-    int num_slices, num_sessions, i, j;
+    bool allowed = false;
+    int num_slices, i;
 
     ogs_assert(supi);
     ogs_assert(dnn);
     ogs_assert(session_data);
+
+    memset(session_data, 0, sizeof(*session_data));
 
     ogs_dbi_sqlite_sync(false);
 
@@ -2103,55 +2886,78 @@ int ogs_dbi_sqlite_session_data(
     snap = *sub;
     ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
 
-    num_slices = load_subscriber_slices(
-            snap.imsi, &snap, slices, OGS_MAX_NUM_OF_SLICE);
-    for (i = 0; i < num_slices; i++) {
-        if (slice_row_matches(&slices[i], s_nssai)) {
-            matched = &slices[i];
-            break;
-        }
-    }
-    if (!matched)
-        return OGS_ERROR;
-
     ul_bps = snap.ambr_ul_kbps ?
         ((uint64_t)snap.ambr_ul_kbps * 1000ULL) : 1000000000ULL;
     dl_bps = snap.ambr_dl_kbps ?
         ((uint64_t)snap.ambr_dl_kbps * 1000ULL) : 1000000000ULL;
 
-    memset(session_data, 0, sizeof(*session_data));
-    num_sessions = load_slice_sessions(
-            snap.imsi, matched, sessions, OGS_MAX_NUM_OF_SESS);
-    if (num_sessions > 0) {
-        for (j = 0; j < num_sessions; j++) {
-            if (ogs_strcasecmp(sessions[j].dnn, dnn) == 0) {
-                populate_session_from_row(
-                        &session_data->session, &sessions[j],
-                        ul_bps, dl_bps, &snap);
-                allowed = true;
-                break;
-            }
-        }
-    } else if (snap.num_allowed_apns == 0) {
-        allowed = true;
-    } else {
-        for (i = 0; i < snap.num_allowed_apns; i++) {
-            if (ogs_strcasecmp(snap.allowed_apns[i], dnn) == 0) {
-                allowed = true;
-                break;
-            }
-        }
-    }
-
-    if (!allowed)
+    num_slices = load_subscriber_slices(
+            snap.imsi, &snap, slices, OGS_SQLITE_MAX_SLICE_ROWS);
+    if (num_slices <= 0)
         return OGS_ERROR;
 
-    if (!session_data->session.name) {
-        is_ims = (ogs_strcasecmp(dnn, "ims") == 0);
-        populate_session_entry(
-                &session_data->session, dnn, (uint8_t)snap.qci,
-                ul_bps, dl_bps, &snap, is_ims);
+    if (!s_nssai) {
+        /*
+         * 4G PCRF (Gx) passes s_nssai == NULL: iterate ALL slices of the
+         * subscriber looking for an explicit subscriber_sessions row for dnn,
+         * falling back to flat allowed_apns only if no slice has child rows.
+         */
+        bool any_slice_has_sessions = false;
+
+        for (i = 0; i < num_slices; i++) {
+            bool slice_had = false;
+            if (match_dnn_on_slice(&snap, &slices[i], dnn, ul_bps, dl_bps,
+                        true, &slice_had, session_data)) {
+                matched = &slices[i];
+                allowed = true;
+                break;
+            }
+            if (slice_had)
+                any_slice_has_sessions = true;
+        }
+        if (!allowed && !any_slice_has_sessions) {
+            if (match_dnn_on_slice(&snap, &slices[0], dnn, ul_bps, dl_bps,
+                        false, NULL, session_data)) {
+                matched = &slices[0];
+                allowed = true;
+            }
+        }
+    } else {
+        /*
+         * 5G PCF/UDR:
+         * 1) Match exact (sst == req->sst && sd.v == req->sd.v) first.
+         *    Empty sub_sd (NO_SD) is NEVER a wildcard when req->sd != NO_SD.
+         * 2) Only if req->sd.v == NO_SD and no exact (req->sst, NO_SD) slice
+         *    exists, allow fallback to a slice with matching req->sst.
+         */
+        for (i = 0; i < num_slices; i++) {
+            uint8_t row_sst = slices[i].sst ? slices[i].sst : 1;
+            ogs_uint24_t row_sd = slice_row_sd(&slices[i]);
+            if (row_sst == s_nssai->sst && row_sd.v == s_nssai->sd.v) {
+                matched = &slices[i];
+                break;
+            }
+        }
+
+        if (matched) {
+            allowed = match_dnn_on_slice(&snap, matched, dnn, ul_bps, dl_bps,
+                    false, NULL, session_data);
+        } else if (s_nssai->sd.v == OGS_S_NSSAI_NO_SD_VALUE) {
+            for (i = 0; i < num_slices; i++) {
+                uint8_t row_sst = slices[i].sst ? slices[i].sst : 1;
+                if (row_sst == s_nssai->sst &&
+                        match_dnn_on_slice(&snap, &slices[i], dnn,
+                            ul_bps, dl_bps, false, NULL, session_data)) {
+                    matched = &slices[i];
+                    allowed = true;
+                    break;
+                }
+            }
+        }
     }
+
+    if (!allowed || !matched)
+        return OGS_ERROR;
 
     load_pcc_rules(snap.imsi, matched, dnn, session_data);
     return OGS_OK;
@@ -2161,12 +2967,19 @@ static ogs_sqlite_sub_t *find_sub_by_imsi_or_msisdn_all_locked(
         const char *imsi_or_msisdn_bcd)
 {
     int i;
+    const char *query = imsi_or_msisdn_bcd;
+
+    if (query[0] == '+')
+        query++;
+
     for (i = 0; i < OGS_SQLITE_NUM_SHARDS; i++) {
         ogs_sqlite_sub_t *sub = NULL;
         ogs_list_for_each(&g_sqlite_ctx.shards[i].sub_list, sub) {
-            if (strcmp(sub->imsi, imsi_or_msisdn_bcd) == 0 ||
-                (sub->msisdn[0] &&
-                 strcmp(sub->msisdn, imsi_or_msisdn_bcd) == 0))
+            if (!sub->enabled)
+                continue;
+            if (strcmp(sub->imsi, query) == 0 ||
+                (sub->msisdn[0] && strcmp(sub->msisdn, query) == 0) ||
+                (sub->msisdn2[0] && strcmp(sub->msisdn2, query) == 0))
                 return sub;
         }
     }
@@ -2177,6 +2990,7 @@ int ogs_dbi_sqlite_msisdn_data(
         const char *imsi_or_msisdn_bcd, ogs_msisdn_data_t *msisdn_data)
 {
     ogs_sqlite_sub_t *sub;
+    char clean_msisdn[2 * OGS_MAX_MSISDN_BCD_LEN + 2];
 
     ogs_assert(imsi_or_msisdn_bcd);
     ogs_assert(msisdn_data);
@@ -2186,7 +3000,7 @@ int ogs_dbi_sqlite_msisdn_data(
 
     lock_all_shards();
     sub = find_sub_by_imsi_or_msisdn_all_locked(imsi_or_msisdn_bcd);
-    if (!sub) {
+    if (!sub || !sub->enabled) {
         unlock_all_shards();
         return OGS_ERROR;
     }
@@ -2195,12 +3009,20 @@ int ogs_dbi_sqlite_msisdn_data(
     ogs_bcd_to_buffer(msisdn_data->imsi.bcd,
             msisdn_data->imsi.buf, &msisdn_data->imsi.len);
 
-    if (sub->msisdn[0]) {
-        ogs_cpystrn(msisdn_data->msisdn[0].bcd, sub->msisdn,
+    sanitize_msisdn_bcd(sub->msisdn, clean_msisdn, sizeof(clean_msisdn));
+    if (clean_msisdn[0]) {
+        ogs_cpystrn(msisdn_data->msisdn[0].bcd, clean_msisdn,
                 OGS_MAX_MSISDN_BCD_LEN + 1);
         ogs_bcd_to_buffer(msisdn_data->msisdn[0].bcd,
                 msisdn_data->msisdn[0].buf, &msisdn_data->msisdn[0].len);
         msisdn_data->num_of_msisdn = 1;
+    }
+    if (msisdn_data->num_of_msisdn == 1 && sub->msisdn2[0]) {
+        ogs_cpystrn(msisdn_data->msisdn[1].bcd, sub->msisdn2,
+                OGS_MAX_MSISDN_BCD_LEN + 1);
+        ogs_bcd_to_buffer(msisdn_data->msisdn[1].bcd,
+                msisdn_data->msisdn[1].buf, &msisdn_data->msisdn[1].len);
+        msisdn_data->num_of_msisdn = 2;
     }
     unlock_all_shards();
     return OGS_OK;
@@ -2213,6 +3035,7 @@ int ogs_dbi_sqlite_ims_data(const char *supi, ogs_ims_data_t *ims_data)
     size_t sidx;
     ogs_sqlite_sub_t *sub;
     char imsi_bcd[16];
+    char clean_msisdn[2 * OGS_MAX_MSISDN_BCD_LEN + 2];
 
     ogs_assert(supi);
     ogs_assert(ims_data);
@@ -2233,12 +3056,20 @@ int ogs_dbi_sqlite_ims_data(const char *supi, ogs_ims_data_t *ims_data)
         return OGS_ERROR;
     }
 
-    if (sub->msisdn[0]) {
-        ogs_cpystrn(ims_data->msisdn[0].bcd, sub->msisdn,
+    sanitize_msisdn_bcd(sub->msisdn, clean_msisdn, sizeof(clean_msisdn));
+    if (clean_msisdn[0]) {
+        ogs_cpystrn(ims_data->msisdn[0].bcd, clean_msisdn,
                 OGS_MAX_MSISDN_BCD_LEN + 1);
         ogs_bcd_to_buffer(ims_data->msisdn[0].bcd,
                 ims_data->msisdn[0].buf, &ims_data->msisdn[0].len);
         ims_data->num_of_msisdn = 1;
+    }
+    if (ims_data->num_of_msisdn == 1 && sub->msisdn2[0]) {
+        ogs_cpystrn(ims_data->msisdn[1].bcd, sub->msisdn2,
+                OGS_MAX_MSISDN_BCD_LEN + 1);
+        ogs_bcd_to_buffer(ims_data->msisdn[1].bcd,
+                ims_data->msisdn[1].buf, &ims_data->msisdn[1].len);
+        ims_data->num_of_msisdn = 2;
     }
     ogs_cpystrn(imsi_bcd, sub->imsi, sizeof(imsi_bcd));
 
@@ -2252,33 +3083,51 @@ int ogs_dbi_sqlite_eir_check_equipment(
 {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
+    int rc;
     int rv = OGS_NOTFOUND;
 
     ogs_assert(pei);
     ogs_assert(record);
     memset(record, 0, sizeof(*record));
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!g_sqlite_ctx.enabled ||
+            !open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return OGS_ERROR;
 
     if (sqlite3_prepare_v2(db,
             "SELECT pei, supi, status FROM eir "
             "WHERE pei=?1 AND (supi=?2 OR supi='') "
             "ORDER BY LENGTH(supi) DESC LIMIT 1;",
-            -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, pei, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, supi ? supi : "", -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            const char *p = (const char *)sqlite3_column_text(stmt, 0);
-            const char *s = (const char *)sqlite3_column_text(stmt, 1);
-            const char *st = (const char *)sqlite3_column_text(stmt, 2);
-            record->pei = ogs_strdup(p ? p : pei);
-            if (s && s[0])
-                record->supi = ogs_strdup(s);
-            record->status = ogs_dbi_eir_status_from_string(st);
-            rv = (record->status == OGS_DBI_EIR_STATUS_UNKNOWN) ?
-                OGS_ERROR : OGS_OK;
+            -1, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return OGS_ERROR;
+    }
+
+    sqlite3_bind_text(stmt, 1, pei, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, supi ? supi : "", -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        const char *p = (const char *)sqlite3_column_text(stmt, 0);
+        const char *s = (const char *)sqlite3_column_text(stmt, 1);
+        const char *st = (const char *)sqlite3_column_text(stmt, 2);
+        record->pei = ogs_strdup(p ? p : pei);
+        if (s && s[0])
+            record->supi = ogs_strdup(s);
+        record->status = ogs_dbi_eir_status_from_string(st);
+        if (record->status == OGS_DBI_EIR_STATUS_UNKNOWN) {
+            if (record->pei)
+                ogs_free(record->pei);
+            if (record->supi)
+                ogs_free(record->supi);
+            memset(record, 0, sizeof(*record));
+            rv = OGS_ERROR;
+        } else {
+            rv = OGS_OK;
         }
+    } else if (rc == SQLITE_DONE) {
+        rv = OGS_NOTFOUND;
+    } else {
+        rv = OGS_ERROR;
     }
 
     sqlite3_finalize(stmt);
@@ -2294,6 +3143,10 @@ bool ogs_dbi_sqlite_authorize_access(
     uint64_t imsi_u64 = 0;
     size_t sidx;
     ogs_sqlite_sub_t *sub;
+    ogs_sqlite_sub_t snap;
+    bool has_any_sessions = false, req_found = false, pref_found = false;
+    char matched_dnn[64], pref_dnn[64], first_dnn[64];
+    const char *preferred_apn = NULL;
     int i;
 
     if (!g_sqlite_ctx.enabled || !parse_imsi_u64(imsi_bcd, &imsi_u64))
@@ -2307,46 +3160,64 @@ bool ogs_dbi_sqlite_authorize_access(
         ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
         return false;
     }
+    snap = *sub;
+    ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
 
     /* Enforce Allowed_TACs whitelist when configured */
-    if (sub->num_allowed_tacs > 0 && current_tac != 0) {
+    if (snap.num_allowed_tacs > 0 && current_tac != 0) {
         bool tac_ok = false;
-        for (i = 0; i < sub->num_allowed_tacs; i++) {
-            if (sub->allowed_tacs[i] == current_tac) {
+        for (i = 0; i < snap.num_allowed_tacs; i++) {
+            if (snap.allowed_tacs[i] == current_tac) {
                 tac_ok = true;
                 break;
             }
         }
-        if (!tac_ok) {
-            ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+        if (!tac_ok)
             return false;
-        }
     }
 
-    /* Enforce Allowed_APNs whitelist & resolve empty APN to first allowed item */
-    if (sub->num_allowed_apns > 0) {
+    if (snap.num_allowed_apns > 0)
+        preferred_apn = snap.allowed_apns[0];
+
+    inspect_subscriber_session_dnns(
+            snap.imsi, requested_apn, preferred_apn,
+            &has_any_sessions,
+            &req_found, matched_dnn, sizeof(matched_dnn),
+            &pref_found, pref_dnn, sizeof(pref_dnn),
+            first_dnn, sizeof(first_dnn));
+
+    if (has_any_sessions) {
+        /* subscriber_sessions is authoritative when rows exist for this UE */
+        if (!requested_apn || !requested_apn[0]) {
+            if (resolved_apn && resolved_apn_len > 0) {
+                ogs_cpystrn(resolved_apn,
+                        pref_found ? pref_dnn : first_dnn,
+                        resolved_apn_len);
+            }
+        } else {
+            if (!req_found)
+                return false;
+            if (resolved_apn && resolved_apn_len > 0)
+                ogs_cpystrn(resolved_apn, matched_dnn, resolved_apn_len);
+        }
+    } else if (snap.num_allowed_apns > 0) {
         if (!requested_apn || !requested_apn[0]) {
             if (resolved_apn && resolved_apn_len > 0)
-                ogs_cpystrn(resolved_apn, sub->allowed_apns[0],
+                ogs_cpystrn(resolved_apn, snap.allowed_apns[0],
                         resolved_apn_len);
         } else {
             bool apn_ok = false;
-            for (i = 0; i < sub->num_allowed_apns; i++) {
-                if (ogs_strcasecmp(sub->allowed_apns[i], requested_apn) == 0) {
+            for (i = 0; i < snap.num_allowed_apns; i++) {
+                if (ogs_strcasecmp(snap.allowed_apns[i], requested_apn) == 0) {
                     apn_ok = true;
                     if (resolved_apn && resolved_apn_len > 0)
-                        ogs_cpystrn(resolved_apn, sub->allowed_apns[i],
+                        ogs_cpystrn(resolved_apn, snap.allowed_apns[i],
                                 resolved_apn_len);
                     break;
                 }
             }
-            if (!apn_ok &&
-                    !sqlite_child_dnn_allowed(sub->imsi, requested_apn)) {
-                ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+            if (!apn_ok)
                 return false;
-            }
-            if (!apn_ok && resolved_apn && resolved_apn_len > 0)
-                ogs_cpystrn(resolved_apn, requested_apn, resolved_apn_len);
         }
     } else if (resolved_apn && resolved_apn_len > 0) {
         ogs_cpystrn(resolved_apn,
@@ -2355,11 +3226,10 @@ bool ogs_dbi_sqlite_authorize_access(
     }
 
     if (ambr_ul_kbps)
-        *ambr_ul_kbps = sub->ambr_ul_kbps;
+        *ambr_ul_kbps = snap.ambr_ul_kbps;
     if (ambr_dl_kbps)
-        *ambr_dl_kbps = sub->ambr_dl_kbps;
+        *ambr_dl_kbps = snap.ambr_dl_kbps;
 
-    ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
     return true;
 }
 
@@ -2405,7 +3275,9 @@ uint64_t ogs_dbi_sqlite_resolve_dest_imsi(const char *dest_digits)
             bool hit = false;
             if (!sub->enabled)
                 continue;
-            if (sub->msisdn[0] && strcmp(sub->msisdn, dest_digits) == 0) {
+            if ((sub->msisdn[0] && strcmp(sub->msisdn, dest_digits) == 0) ||
+                (sub->msisdn2[0] &&
+                 strcmp(sub->msisdn2, dest_digits) == 0)) {
                 matched = sub->imsi_u64;
                 unlock_all_shards();
                 return matched;
@@ -2438,48 +3310,166 @@ int ogs_dbi_sqlite_upsert_subscriber(
 {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
-    char enc_key[256], enc_op[256], ambr_str[64];
-    uint64_t imsi_u64 = 0;
+    char enc_key[300], enc_op[300], ambr_str[64];
+    char eff_op_type[16], eff_sqn_hex[16];
+    char clean_msisdn[2 * OGS_MAX_MSISDN_BCD_LEN + 2];
+    char clean_sd[8];
+    uint8_t tmp_bytes[OGS_KEY_LEN];
+    size_t parsed_len = 0, sidx;
+    uint64_t imsi_u64 = 0, explicit_sqn = 0;
+    bool has_explicit_sqn = false;
     const char *sql;
-    int rc;
+    int rc, rv;
 
-    if (!g_sqlite_ctx.enabled || !spec || !parse_imsi_u64(spec->imsi, &imsi_u64)) {
+    if (!g_sqlite_ctx.enabled || !spec ||
+            !parse_imsi_u64(spec->imsi, &imsi_u64)) {
         if (err_buf && err_buf_len)
             ogs_cpystrn(err_buf, "invalid_imsi", err_buf_len);
         return OGS_ERROR;
     }
 
-    if (!ogs_dbi_secretbox_encrypt(
-            g_sqlite_ctx.master_key, spec->key_hex, enc_key, sizeof(enc_key)) ||
-        !ogs_dbi_secretbox_encrypt(
-            g_sqlite_ctx.master_key, spec->op_hex, enc_op, sizeof(enc_op))) {
+    if (is_create && (!spec->key_hex[0] || !spec->op_hex[0])) {
         if (err_buf && err_buf_len)
-            ogs_cpystrn(err_buf, "encrypt_failed", err_buf_len);
+            ogs_cpystrn(err_buf, "missing_credentials", err_buf_len);
         return OGS_ERROR;
     }
+
+    if (spec->key_hex[0]) {
+        if (!hex_to_bytes(spec->key_hex, tmp_bytes, OGS_KEY_LEN, &parsed_len) ||
+                parsed_len != OGS_KEY_LEN) {
+            secure_zero(tmp_bytes, sizeof(tmp_bytes));
+            if (err_buf && err_buf_len)
+                ogs_cpystrn(err_buf, "invalid_key_hex", err_buf_len);
+            return OGS_ERROR;
+        }
+        secure_zero(tmp_bytes, sizeof(tmp_bytes));
+        if (!ogs_dbi_secretbox_encrypt(
+                g_sqlite_ctx.master_key, spec->key_hex,
+                enc_key, sizeof(enc_key))) {
+            if (err_buf && err_buf_len)
+                ogs_cpystrn(err_buf, "encrypt_failed", err_buf_len);
+            return OGS_ERROR;
+        }
+    } else {
+        enc_key[0] = '\0';
+    }
+
+    if (spec->op_hex[0]) {
+        if (!hex_to_bytes(spec->op_hex, tmp_bytes, OGS_KEY_LEN, &parsed_len) ||
+                parsed_len != OGS_KEY_LEN) {
+            secure_zero(tmp_bytes, sizeof(tmp_bytes));
+            secure_zero(enc_key, sizeof(enc_key));
+            if (err_buf && err_buf_len)
+                ogs_cpystrn(err_buf, "invalid_op_hex", err_buf_len);
+            return OGS_ERROR;
+        }
+        secure_zero(tmp_bytes, sizeof(tmp_bytes));
+        if (!ogs_dbi_secretbox_encrypt(
+                g_sqlite_ctx.master_key, spec->op_hex,
+                enc_op, sizeof(enc_op))) {
+            secure_zero(enc_key, sizeof(enc_key));
+            if (err_buf && err_buf_len)
+                ogs_cpystrn(err_buf, "encrypt_failed", err_buf_len);
+            return OGS_ERROR;
+        }
+    } else {
+        enc_op[0] = '\0';
+    }
+
+    if (spec->sqn_hex[0]) {
+        uint8_t sqn_be[6];
+        if (!hex_to_bytes(spec->sqn_hex, sqn_be, 6, &parsed_len) ||
+                parsed_len != 6) {
+            secure_zero(enc_key, sizeof(enc_key));
+            secure_zero(enc_op, sizeof(enc_op));
+            if (err_buf && err_buf_len)
+                ogs_cpystrn(err_buf, "invalid_sqn_hex", err_buf_len);
+            return OGS_ERROR;
+        }
+        explicit_sqn = sqn_be6_to_u64(sqn_be);
+        has_explicit_sqn = true;
+        ogs_cpystrn(eff_sqn_hex, spec->sqn_hex, sizeof(eff_sqn_hex));
+    } else {
+        ogs_cpystrn(eff_sqn_hex, "000000000020", sizeof(eff_sqn_hex));
+    }
+
+    ogs_cpystrn(eff_op_type,
+            spec->op_type[0] ? spec->op_type : "opc", sizeof(eff_op_type));
+    normalize_msisdn_list(spec->msisdn, clean_msisdn, sizeof(clean_msisdn));
+    lowercase_copy(clean_sd, spec->slice_sd, sizeof(clean_sd));
 
     ogs_snprintf(ambr_str, sizeof(ambr_str), "%u:%u",
             spec->ambr_ul_kbps, spec->ambr_dl_kbps);
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db)) {
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db)) {
+        secure_zero(enc_key, sizeof(enc_key));
+        secure_zero(enc_op, sizeof(enc_op));
         if (err_buf && err_buf_len)
             ogs_cpystrn(err_buf, "db_open_failed", err_buf_len);
         return OGS_ERROR;
     }
 
+    /*
+     * On edit (!is_create), preserve existing encrypted key_hex / op_hex
+     * (and op_type / sqn when omitted) from subscribers instead of
+     * overwriting credentials with an encrypted empty string.
+     */
+    if (!is_create && (!enc_key[0] || !enc_op[0] || !has_explicit_sqn)) {
+        sqlite3_stmt *sel = NULL;
+        if (sqlite3_prepare_v2(db,
+                "SELECT key_hex, op_type, op_hex, sqn "
+                "FROM subscribers WHERE imsi=?1;",
+                -1, &sel, NULL) != SQLITE_OK) {
+            sqlite3_close(db);
+            secure_zero(enc_key, sizeof(enc_key));
+            secure_zero(enc_op, sizeof(enc_op));
+            return OGS_ERROR;
+        }
+        sqlite3_bind_text(sel, 1, spec->imsi, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(sel) != SQLITE_ROW) {
+            sqlite3_finalize(sel);
+            sqlite3_close(db);
+            secure_zero(enc_key, sizeof(enc_key));
+            secure_zero(enc_op, sizeof(enc_op));
+            if (err_buf && err_buf_len)
+                ogs_cpystrn(err_buf, "not_found", err_buf_len);
+            return OGS_ERROR;
+        }
+        if (!enc_key[0]) {
+            const char *cur_k = (const char *)sqlite3_column_text(sel, 0);
+            ogs_cpystrn(enc_key, cur_k ? cur_k : "", sizeof(enc_key));
+        }
+        if (!enc_op[0]) {
+            const char *cur_ot = (const char *)sqlite3_column_text(sel, 1);
+            const char *cur_op = (const char *)sqlite3_column_text(sel, 2);
+            ogs_cpystrn(enc_op, cur_op ? cur_op : "", sizeof(enc_op));
+            if (cur_ot && cur_ot[0])
+                ogs_cpystrn(eff_op_type, cur_ot, sizeof(eff_op_type));
+        }
+        if (!has_explicit_sqn) {
+            const char *cur_sqn = (const char *)sqlite3_column_text(sel, 3);
+            if (cur_sqn && cur_sqn[0])
+                ogs_cpystrn(eff_sqn_hex, cur_sqn, sizeof(eff_sqn_hex));
+        }
+        sqlite3_finalize(sel);
+    }
+
     sql = is_create ?
         "INSERT INTO subscribers "
         "(imsi,name,auth,key_hex,op_type,op_hex,amf,sqn,qci,ip_alloc,"
-        "allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd) "
-        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17);" :
+        "allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd,"
+        "cs_allowed) "
+        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18);" :
         "UPDATE subscribers SET "
         "name=?2,auth=?3,key_hex=?4,op_type=?5,op_hex=?6,amf=?7,sqn=?8,qci=?9,"
         "ip_alloc=?10,allowed_apns=?11,allowed_tacs=?12,ambr=?13,enabled=?14,"
-        "msisdn=?15,slice_sst=?16,slice_sd=?17 WHERE imsi=?1;";
+        "msisdn=?15,slice_sst=?16,slice_sd=?17,cs_allowed=?18 WHERE imsi=?1;";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         sqlite3_close(db);
+        secure_zero(enc_key, sizeof(enc_key));
+        secure_zero(enc_op, sizeof(enc_op));
         return OGS_ERROR;
     }
 
@@ -2487,19 +3477,20 @@ int ogs_dbi_sqlite_upsert_subscriber(
     sqlite3_bind_text(stmt, 2, spec->name[0] ? spec->name : "ue", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, spec->auth[0] ? spec->auth : "mil", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, enc_key, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, spec->op_type[0] ? spec->op_type : "opc", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, eff_op_type, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, enc_op, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 7, spec->amf_hex[0] ? spec->amf_hex : "8000", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 8, spec->sqn_hex[0] ? spec->sqn_hex : "000000000020", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, eff_sqn_hex, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 9, spec->qci ? spec->qci : 9);
     sqlite3_bind_text(stmt, 10, spec->ip_alloc[0] ? spec->ip_alloc : "dynamic", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 11, spec->allowed_apns[0] ? spec->allowed_apns : "*", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 12, spec->allowed_tacs[0] ? spec->allowed_tacs : "*", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 13, ambr_str, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 14, spec->enabled ? 1 : 0);
-    sqlite3_bind_text(stmt, 15, spec->msisdn, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 15, clean_msisdn, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 16, spec->slice_sst ? spec->slice_sst : 1);
-    sqlite3_bind_text(stmt, 17, spec->slice_sd, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 17, clean_sd, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 18, spec->cs_allowed ? 1 : 0);
 
     rc = sqlite3_step(stmt);
     if (rc == SQLITE_DONE && !is_create && sqlite3_changes(db) <= 0)
@@ -2515,7 +3506,22 @@ int ogs_dbi_sqlite_upsert_subscriber(
         return OGS_ERROR;
     }
 
-    return reload_subscribers_from_sqlite(true);
+    rv = reload_subscribers_from_sqlite(true);
+    if (rv != OGS_OK)
+        return rv;
+
+    if (has_explicit_sqn) {
+        ogs_sqlite_sub_t *sub;
+        sidx = shard_for_imsi_u64(imsi_u64);
+        ogs_thread_mutex_lock(&g_sqlite_ctx.shards[sidx].mutex);
+        sub = find_sub_in_shard_locked(sidx, imsi_u64);
+        if (sub)
+            sub->sqn = explicit_sqn;
+        ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+        (void)compact_sqn_wal();
+    }
+
+    return OGS_OK;
 }
 
 int ogs_dbi_sqlite_delete_subscriber(
@@ -2526,7 +3532,7 @@ int ogs_dbi_sqlite_delete_subscriber(
     uint64_t imsi_u64 = 0;
     size_t sidx;
     ogs_sqlite_sub_t *sub;
-    int changes;
+    int rc, changes;
 
     if (!g_sqlite_ctx.enabled || !parse_imsi_u64(imsi_bcd, &imsi_u64)) {
         if (err_buf && err_buf_len)
@@ -2534,26 +3540,59 @@ int ogs_dbi_sqlite_delete_subscriber(
         return OGS_ERROR;
     }
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return OGS_ERROR;
 
-    delete_subscriber_children(db, imsi_bcd);
+    if (!sqlite_exec_simple(db, "BEGIN IMMEDIATE;")) {
+        sqlite3_close(db);
+        if (err_buf && err_buf_len)
+            ogs_cpystrn(err_buf, "db_tx_failed", err_buf_len);
+        return OGS_ERROR;
+    }
+
+    if (!delete_subscriber_children(db, imsi_bcd)) {
+        (void)sqlite_exec_simple(db, "ROLLBACK;");
+        sqlite3_close(db);
+        if (err_buf && err_buf_len)
+            ogs_cpystrn(err_buf, "db_step_failed", err_buf_len);
+        return OGS_ERROR;
+    }
+
     if (sqlite3_prepare_v2(db, "DELETE FROM subscribers WHERE imsi=?1;",
             -1, &stmt, NULL) != SQLITE_OK) {
+        (void)sqlite_exec_simple(db, "ROLLBACK;");
         sqlite3_close(db);
         return OGS_ERROR;
     }
     sqlite3_bind_text(stmt, 1, imsi_bcd, -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
+    rc = sqlite3_step(stmt);
     changes = sqlite3_changes(db);
     sqlite3_finalize(stmt);
-    sqlite3_close(db);
+
+    if (rc != SQLITE_DONE) {
+        (void)sqlite_exec_simple(db, "ROLLBACK;");
+        sqlite3_close(db);
+        if (err_buf && err_buf_len)
+            ogs_cpystrn(err_buf, "db_step_failed", err_buf_len);
+        return OGS_ERROR;
+    }
 
     if (changes <= 0) {
+        (void)sqlite_exec_simple(db, "ROLLBACK;");
+        sqlite3_close(db);
         if (err_buf && err_buf_len)
             ogs_cpystrn(err_buf, "not_found", err_buf_len);
         return OGS_ERROR;
     }
+
+    if (!sqlite_exec_simple(db, "COMMIT;")) {
+        (void)sqlite_exec_simple(db, "ROLLBACK;");
+        sqlite3_close(db);
+        if (err_buf && err_buf_len)
+            ogs_cpystrn(err_buf, "db_commit_failed", err_buf_len);
+        return OGS_ERROR;
+    }
+    sqlite3_close(db);
 
     sidx = shard_for_imsi_u64(imsi_u64);
     ogs_thread_mutex_lock(&g_sqlite_ctx.shards[sidx].mutex);
@@ -2563,6 +3602,8 @@ int ogs_dbi_sqlite_delete_subscriber(
         free_sub_entry(sub);
     }
     ogs_thread_mutex_unlock(&g_sqlite_ctx.shards[sidx].mutex);
+
+    (void)compact_sqn_wal();
     return OGS_OK;
 }
 
@@ -2575,7 +3616,7 @@ int ogs_dbi_sqlite_set_subscriber_enabled(
     uint64_t imsi_u64 = 0;
     size_t sidx;
     ogs_sqlite_sub_t *sub;
-    int changes;
+    int rc, changes;
 
     if (!g_sqlite_ctx.enabled || !parse_imsi_u64(imsi_bcd, &imsi_u64)) {
         if (err_buf && err_buf_len)
@@ -2583,7 +3624,7 @@ int ogs_dbi_sqlite_set_subscriber_enabled(
         return OGS_ERROR;
     }
 
-    if (!open_and_ensure_schema(g_sqlite_ctx.db_path, &db))
+    if (!open_sqlite_handle(g_sqlite_ctx.db_path, &db))
         return OGS_ERROR;
 
     if (sqlite3_prepare_v2(db,
@@ -2594,10 +3635,16 @@ int ogs_dbi_sqlite_set_subscriber_enabled(
     }
     sqlite3_bind_int(stmt, 1, enabled ? 1 : 0);
     sqlite3_bind_text(stmt, 2, imsi_bcd, -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
+    rc = sqlite3_step(stmt);
     changes = sqlite3_changes(db);
     sqlite3_finalize(stmt);
     sqlite3_close(db);
+
+    if (rc != SQLITE_DONE) {
+        if (err_buf && err_buf_len)
+            ogs_cpystrn(err_buf, "db_step_failed", err_buf_len);
+        return OGS_ERROR;
+    }
 
     if (changes <= 0) {
         if (err_buf && err_buf_len)
@@ -2638,21 +3685,12 @@ bool ogs_dbi_sqlite_uri_is_sqlite(const char *db_uri)
 }
 bool ogs_dbi_sqlite_is_enabled(void) { return false; }
 const char *ogs_dbi_sqlite_db_path(void) { return NULL; }
-static void sqlite_sync_main(void *data)
-{
-    int i;
-    (void)data;
-    while (!g_sqlite_ctx.sync_stop) {
-        for (i = 0; i < 10 && !g_sqlite_ctx.sync_stop; i++)
-            usleep(100 * 1000);
-        if (!g_sqlite_ctx.sync_stop)
-            (void)ogs_dbi_sqlite_sync(false);
-    }
-}
 
 int ogs_dbi_sqlite_init(const char *db_uri_or_path)
 {
     (void)db_uri_or_path;
+    if (__ogs_dbi_domain == 0)
+        ogs_log_install_domain(&__ogs_dbi_domain, "dbi", ogs_core()->log.level);
     ogs_error("Open5GS was built without SQLite support (-Dsqlite=disabled)");
     return OGS_ERROR;
 }
@@ -2679,7 +3717,7 @@ int ogs_dbi_sqlite_ims_data(const char *s, ogs_ims_data_t *d)
 int ogs_dbi_sqlite_eir_check_equipment(const char *s, const char *p, ogs_dbi_eir_record_t *r)
 { (void)s; (void)p; (void)r; return OGS_NOTFOUND; }
 bool ogs_dbi_sqlite_authorize_access(const char *i, const char *a, uint16_t t, char *r, size_t rl, uint32_t *u, uint32_t *d)
-{ (void)i; (void)a; (void)t; (void)r; (void)rl; (void)u; (void)d; return true; }
+{ (void)i; (void)a; (void)t; (void)r; (void)rl; (void)u; (void)d; return false; }
 uint64_t ogs_dbi_sqlite_resolve_dest_imsi(const char *d) { (void)d; return 0; }
 int ogs_dbi_sqlite_upsert_subscriber(const ogs_dbi_sqlite_sub_spec_t *s, bool c, char *e, size_t el)
 { (void)s; (void)c; (void)e; (void)el; return OGS_ERROR; }

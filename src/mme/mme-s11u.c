@@ -1,6 +1,7 @@
 /* S11-U endpoint. All bearer and socket operations run on the MME loop. */
 #include "mme-context.h"
 #include "mme-gtp-path.h"
+#include "mme-path.h"
 #include "s1ap-path.h"
 
 static ogs_hash_t *by_teid;
@@ -23,13 +24,42 @@ static void discard_pending(mme_bearer_t *b)
 
 void mme_s11u_expire(void)
 {
-    mme_bearer_t *b;
-    while (queued) {
-        b = ogs_container_of(ogs_list_first(&pending), mme_bearer_t, s11u_node);
-        if (b->s11u_deadline > ogs_get_monotonic_time())
-            break;
-        discard_pending(b);
+    mme_bearer_t *b = NULL, *next_b = NULL;
+    ogs_time_t now;
+
+    if (!queued)
+        return;
+    now = ogs_get_monotonic_time();
+    ogs_list_for_each_entry_safe(&pending, next_b, b, s11u_node) {
+        if (now >= b->s11u_deadline)
+            discard_pending(b);
     }
+}
+
+static ogs_time_t s11u_pending_ttl(const mme_ue_t *ue)
+{
+    static const uint32_t k_nb_edrx_sec[16] = {
+        30, 30, 30, 41, 62, 82, 164, 328,
+        656, 1311, 2622, 5243, 10486, 10486, 30, 30
+    };
+    uint32_t ttl_s = 30;
+
+    if (ue) {
+        if (ue->ciot.psm_grant.edrx_granted) {
+            uint32_t edrx_s = k_nb_edrx_sec[ue->ciot.psm_grant.edrx_value & 0x0Fu] + 30;
+            if (edrx_s > ttl_s)
+                ttl_s = edrx_s;
+        }
+        if (ue->ciot.psm_grant.psm_granted &&
+            ue->ciot.psm_grant.t3412_ext_s > 0 &&
+            ue->ciot.psm_grant.t3412_ext_s != OGS_CIOT_TIMER_DEACTIVATED) {
+            uint32_t psm_s = ue->ciot.psm_grant.t3412_ext_s > 86400u ?
+                86460u : (ue->ciot.psm_grant.t3412_ext_s + 60u);
+            if (psm_s > ttl_s)
+                ttl_s = psm_s;
+        }
+    }
+    return ogs_time_from_sec(ttl_s);
 }
 
 static void end_modify(mme_bearer_t *b)
@@ -185,29 +215,55 @@ void mme_s11u_flush(mme_ue_t *ue)
     }
     if (release && sent && ECM_CONNECTED(ue)) {
         enb_ue_t *ran = enb_ue_find_by_id(ue->enb_ue_id);
-        mme_ntn_ue_enter_idle(ue);
-        s1ap_send_ue_context_release_command(ran, S1AP_Cause_PR_nas,
-                S1AP_CauseNas_normal_release,
-                S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+        if (ran) {
+            if (SESSION_CONTEXT_IS_AVAILABLE(ue)) {
+                ran->relcause.group = S1AP_Cause_PR_nas;
+                ran->relcause.cause = S1AP_CauseNas_normal_release;
+                mme_send_release_access_bearer_or_ue_context_release(ran);
+            } else {
+                mme_ntn_ue_enter_idle(ue);
+                s1ap_send_ue_context_release_command(ran, S1AP_Cause_PR_nas,
+                        S1AP_CauseNas_normal_release,
+                        S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+            }
+        }
     }
 }
 
-static bool matches_pdn(mme_sess_t *sess, const uint8_t *p, size_t n)
+static bool matches_pdn(
+        mme_sess_t *sess, const uint8_t *p, size_t n, size_t *out_ip_len)
 {
     const ogs_paa_t *paa = &sess->paa;
     bool dual = paa->session_type == OGS_PDU_SESSION_TYPE_IPV4V6;
-    if (sess->ciot_non_ip || n < 20 || n > 1600)
+    if (sess->ciot_non_ip || n < 20)
         return false;
-    if (p[0] >> 4 == 4 && (dual || paa->session_type == OGS_PDU_SESSION_TYPE_IPV4)) {
+    if ((p[0] >> 4) == 4 &&
+        (dual || paa->session_type == OGS_PDU_SESSION_TYPE_IPV4)) {
         size_t ihl = (p[0] & 15) * 4;
+        size_t ip_total_len = (((size_t)p[2] << 8) | p[3]);
         uint32_t dst = dual ? paa->both.addr : paa->addr;
-        return ihl >= 20 && ihl <= n && (((size_t)p[2] << 8) | p[3]) == n &&
-            !memcmp(p + 16, &dst, 4);
+        if (ihl >= 20 && ip_total_len >= ihl && ip_total_len <= n &&
+            ip_total_len <= 1600 && !memcmp(p + 16, &dst, 4)) {
+            if (out_ip_len)
+                *out_ip_len = ip_total_len;
+            return true;
+        }
+        return false;
     }
-    return p[0] >> 4 == 6 && n >= 40 &&
-        (dual || paa->session_type == OGS_PDU_SESSION_TYPE_IPV6) &&
-        (((size_t)p[4] << 8) | p[5]) == n - 40 &&
-        !memcmp(p + 24, dual ? paa->both.addr6 : paa->addr6, 8);
+    if ((p[0] >> 4) == 6 && n >= 40 &&
+        (dual || paa->session_type == OGS_PDU_SESSION_TYPE_IPV6)) {
+        size_t ip_total_len = 40 + (((size_t)p[4] << 8) | p[5]);
+        bool is_ll = (p[24] == 0xfe && (p[25] & 0xc0) == 0x80);
+        bool is_mcast = (p[24] == 0xff && p[25] == 0x02);
+        if (ip_total_len >= 40 && ip_total_len <= n && ip_total_len <= 1600 &&
+            (is_ll || is_mcast ||
+             !memcmp(p + 24, dual ? paa->both.addr6 : paa->addr6, 8))) {
+            if (out_ip_len)
+                *out_ip_len = ip_total_len;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void receive_s11u(short when, ogs_socket_t fd, void *data)
@@ -218,6 +274,7 @@ static void receive_s11u(short when, ogs_socket_t fd, void *data)
     mme_bearer_t *b;
     mme_ue_t *ue;
     mme_sess_t *sess;
+    size_t ip_len = 0;
     ssize_t n;
     int header;
     if (!pkt)
@@ -253,8 +310,12 @@ static void receive_s11u(short when, ogs_socket_t fd, void *data)
     ue = mme_ue_find_by_id(b->mme_ue_id);
     sess = mme_sess_find_by_id(b->sess_id);
     ogs_pkbuf_pull(pkt, header);
-    if (!ue || !sess || !matches_pdn(sess, pkt->data, pkt->len))
+    if (!ue || !sess || !matches_pdn(sess, pkt->data, pkt->len, &ip_len))
         goto out;
+    if (ip_len < pkt->len) {
+        pkt->len = (unsigned int)ip_len;
+        pkt->tail = pkt->data + ip_len;
+    }
     if (ECM_CONNECTED(ue) && !b->s11u_modifying) {
         if (!mme_ciot_send_esm(ue, b->ebi, pkt->data, pkt->len))
             ogs_warn("S11-U NAS delivery failed for EBI %u", b->ebi);
@@ -268,7 +329,7 @@ static void receive_s11u(short when, ogs_socket_t fd, void *data)
     ogs_list_add(&pending, &b->s11u_node);
     queued++;
     b->s11u_pending = pkt;
-    b->s11u_deadline = ogs_get_monotonic_time() + ogs_time_from_sec(30);
+    b->s11u_deadline = ogs_get_monotonic_time() + s11u_pending_ttl(ue);
     if (!ECM_CONNECTED(ue) && !mme_ntn_ue_is_in_psm(ue) && !MME_PAGING_ONGOING(ue))
         s1ap_send_paging(ue, S1AP_CNDomain_ps);
     return;

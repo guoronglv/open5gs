@@ -93,6 +93,19 @@ void ogs_cp_rohc_configure(
     ogs_cp_rohc_reset(eng);
 }
 
+static bool profile_is_allowed(const ogs_cp_rohc_engine_t *eng, uint8_t profile)
+{
+    if (profile == OGS_ROHC_PROFILE_ID_UNCOMP)
+        return true;
+    if (profile == OGS_ROHC_PROFILE_ID_UDP)
+        return (eng->profiles &
+                (OGS_ROHC_PROFILE_BIT_0x0002 | OGS_ROHC_PROFILE_BIT_0x0102)) != 0;
+    if (profile == OGS_ROHC_PROFILE_ID_IP)
+        return (eng->profiles &
+                (OGS_ROHC_PROFILE_BIT_0x0004 | OGS_ROHC_PROFILE_BIT_0x0104)) != 0;
+    return false;
+}
+
 static uint8_t select_profile(
         const ogs_cp_rohc_engine_t *eng, uint8_t l4_proto, size_t l4_len)
 {
@@ -214,7 +227,8 @@ bool ogs_cp_rohc_compress(
 {
     uint8_t ver;
     ogs_rohc_flow_ctx_t flow;
-    size_t l3_hdr_len = 0, l4_avail, payload_offset, w = 0;
+    size_t l3_hdr_len = 0, l4_avail, payload_offset, payload_len, w = 0;
+    size_t cid_bytes, needed;
     uint16_t udp_csum = 0;
     bool need_ir = true;
     int cid;
@@ -230,6 +244,9 @@ bool ogs_cp_rohc_compress(
         *out_len = in_len;
         return true;
     }
+
+    if (out_cap < 4)
+        return false;
 
     memset(&flow, 0, sizeof(flow));
     flow.valid = true;
@@ -255,19 +272,11 @@ bool ogs_cp_rohc_compress(
     } else if (ver == 6) {
         uint16_t plen;
         if (in_len < 40) {
-            if (out_cap < in_len)
-                return false;
-            memcpy(out, in, in_len);
-            *out_len = in_len;
-            return true;
+            return emit_uncompressed_ir(eng, in, in_len, out, out_cap, out_len);
         }
         plen = (uint16_t)((in[4] << 8) | in[5]);
         if ((size_t)(40 + plen) != in_len) {
-            if (out_cap < in_len)
-                return false;
-            memcpy(out, in, in_len);
-            *out_len = in_len;
-            return true;
+            return emit_uncompressed_ir(eng, in, in_len, out, out_cap, out_len);
         }
         flow.ip_version = 6;
         flow.tos_tc = (uint8_t)(((in[0] & 0x0F) << 4) | ((in[1] >> 4) & 0x0F));
@@ -279,11 +288,7 @@ bool ogs_cp_rohc_compress(
         memcpy(flow.daddr6, &in[24], 16);
         l3_hdr_len = 40;
     } else {
-        if (out_cap < in_len)
-            return false;
-        memcpy(out, in, in_len);
-        *out_len = in_len;
-        return true;
+        return emit_uncompressed_ir(eng, in, in_len, out, out_cap, out_len);
     }
 
     l4_avail = in_len - l3_hdr_len;
@@ -308,19 +313,31 @@ bool ogs_cp_rohc_compress(
         }
     }
 
-    if (out_cap < in_len + 64)
-        return false;
-
+    payload_len = in_len - payload_offset;
     cid = find_or_alloc_comp_cid(eng, &flow, &need_ir);
     ctx = &eng->comp_ctx[cid];
-
-    if (cid > 0)
-        out[w++] = (uint8_t)(0xE0 | (cid & 0x0F));
+    cid_bytes = (cid > 0) ? 1u : 0u;
 
     if (need_ir) {
-        uint16_t next_sn = (ctx->valid && same_static_flow(ctx, &flow)) ?
+        uint16_t next_sn;
+        size_t crc_idx;
+
+        needed = cid_bytes + 3u +
+                 (flow.ip_version == 4 ? 10u : 36u) +
+                 (flow.profile_id == OGS_ROHC_PROFILE_ID_UDP ? 4u : 0u) +
+                 4u +
+                 (flow.ip_version == 4 ? 2u : 0u) +
+                 (flow.profile_id == OGS_ROHC_PROFILE_ID_UDP ? 2u : 0u) +
+                 payload_len;
+        if (out_cap < needed)
+            return false;
+
+        if (cid > 0)
+            out[w++] = (uint8_t)(0xE0 | (cid & 0x0F));
+
+        next_sn = (ctx->valid && same_static_flow(ctx, &flow)) ?
             (uint16_t)(ctx->sn + 1) : 1;
-        size_t crc_idx = w + 2;
+        crc_idx = w + 2;
 
         *ctx = flow;
         ctx->sn = next_sn;
@@ -372,6 +389,15 @@ bool ogs_cp_rohc_compress(
         size_t hdr_len;
         uint8_t crc3;
 
+        needed = cid_bytes + (seq_ip_id ? 1u : 4u) +
+                 (ctx->profile_id == OGS_ROHC_PROFILE_ID_UDP ? 2u : 0u) +
+                 payload_len;
+        if (out_cap < needed)
+            return false;
+
+        if (cid > 0)
+            out[w++] = (uint8_t)(0xE0 | (cid & 0x0F));
+
         ctx->sn = new_sn;
         ctx->ip_id = flow.ip_id;
         ctx->pkt_count++;
@@ -393,8 +419,8 @@ bool ogs_cp_rohc_compress(
         }
     }
 
-    memcpy(out + w, in + payload_offset, in_len - payload_offset);
-    *out_len = w + (in_len - payload_offset);
+    memcpy(out + w, in + payload_offset, payload_len);
+    *out_len = w + payload_len;
     eng->compressed_pkts++;
     return true;
 }
@@ -460,6 +486,7 @@ bool ogs_cp_rohc_decompress(
 
         if ((profile != OGS_ROHC_PROFILE_ID_UDP &&
              profile != OGS_ROHC_PROFILE_ID_IP) ||
+            !profile_is_allowed(eng, profile) ||
             !has_dyn || in_len - pos < 4)
             return false;
 
@@ -522,6 +549,13 @@ bool ogs_cp_rohc_decompress(
 
         payload_len = in_len - cur;
         l4_total = payload_len + (profile == OGS_ROHC_PROFILE_ID_UDP ? 8 : 0);
+        if (ir_ctx.ip_version == 4) {
+            if (20u + l4_total > 65535u)
+                return false;
+        } else {
+            if (l4_total > 65535u)
+                return false;
+        }
         hdr_len = build_header_image(&ir_ctx, hdr_img);
         if (out_cap < hdr_len + payload_len)
             return false;
@@ -571,7 +605,7 @@ bool ogs_cp_rohc_decompress(
     }
 
     ctx = &eng->decomp_ctx[cid];
-    if (!ctx->valid)
+    if (!ctx->valid || !profile_is_allowed(eng, ctx->profile_id))
         return false;
 
     candidate = *ctx;
@@ -619,6 +653,13 @@ bool ogs_cp_rohc_decompress(
 
     payload_len = in_len - cur;
     l4_total = payload_len + (candidate.profile_id == OGS_ROHC_PROFILE_ID_UDP ? 8 : 0);
+    if (candidate.ip_version == 4) {
+        if (20u + l4_total > 65535u)
+            return false;
+    } else {
+        if (l4_total > 65535u)
+            return false;
+    }
     if (out_cap < hdr_len + payload_len)
         return false;
 
@@ -692,26 +733,30 @@ void ogs_ciot_encode_apn_rate_control_pco(
         uint8_t out4[4])
 {
     uint8_t time_unit = 3; /* minute */
-    uint32_t scaled = max_pkts;
+    uint64_t scaled = (uint64_t)max_pkts;
 
-    if (window_sec >= 604800 && (window_sec % 604800) == 0) {
+    if (!out4)
+        return;
+
+    if (window_sec >= 604800u && (window_sec % 604800u) == 0) {
         time_unit = 6;
-        scaled = max_pkts / (window_sec / 604800);
-    } else if (window_sec >= 86400 && (window_sec % 86400) == 0) {
+        scaled = (uint64_t)max_pkts / (window_sec / 604800u);
+    } else if (window_sec >= 86400u && (window_sec % 86400u) == 0) {
         time_unit = 5;
-        scaled = max_pkts / (window_sec / 86400);
-    } else if (window_sec >= 3600 && (window_sec % 3600) == 0) {
+        scaled = (uint64_t)max_pkts / (window_sec / 86400u);
+    } else if (window_sec >= 3600u && (window_sec % 3600u) == 0) {
         time_unit = 4;
-        scaled = max_pkts / (window_sec / 3600);
-    } else if (window_sec > 60) {
-        scaled = (max_pkts * 60u) / window_sec;
-        if (scaled == 0)
-            scaled = 1;
+        scaled = (uint64_t)max_pkts / (window_sec / 3600u);
+    } else if (window_sec > 60u) {
+        scaled = ((uint64_t)max_pkts * 60ULL) / (uint64_t)window_sec;
+    } else if (window_sec > 0u && window_sec < 60u) {
+        uint64_t mult = (uint64_t)((60u + window_sec - 1u) / window_sec);
+        scaled = (uint64_t)max_pkts * mult;
     }
     if (scaled == 0)
         scaled = 1;
-    if (scaled > 0xFFFFFFu)
-        scaled = 0xFFFFFFu;
+    if (scaled > 0xFFFFFFULL)
+        scaled = 0xFFFFFFULL;
 
     out4[0] = (uint8_t)((aer_allowed ? 0x08 : 0x00) | (time_unit & 0x07));
     out4[1] = (uint8_t)((scaled >> 16) & 0xFF);

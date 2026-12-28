@@ -422,11 +422,42 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             CLEAR_S1_CONTEXT(mme_ue);
             mme_ntn_ue_on_connected(mme_ue);
 
-            r = s1ap_send_initial_context_setup_request(mme_ue);
-            if (r != OGS_OK) {
-                ogs_error("[%s] Cannot send Initial Context Setup Request "
-                        "for Service Request", mme_ue->imsi_bcd);
-                break;
+            {
+                mme_sess_t *iter_sess = NULL;
+                mme_bearer_t *iter_bearer = NULL;
+                bool has_s1u_erab = false;
+                bool has_s11u_only = false;
+
+                ogs_list_for_each(&mme_ue->sess_list, iter_sess) {
+                    if (iter_sess->ciot_non_ip)
+                        continue;
+                    ogs_list_for_each(&iter_sess->bearer_list, iter_bearer) {
+                        if (OGS_FSM_CHECK(&iter_bearer->sm, esm_state_active) &&
+                            iter_bearer->sgw_s11u_teid && !iter_bearer->sgw_s1u_teid)
+                            has_s11u_only = true;
+                        if (OGS_FSM_CHECK(&iter_bearer->sm, esm_state_active) &&
+                            iter_bearer->sgw_s1u_teid &&
+                            (iter_bearer->sgw_s1u_ip.ipv4 ||
+                             iter_bearer->sgw_s1u_ip.ipv6)) {
+                            has_s1u_erab = true;
+                            break;
+                        }
+                    }
+                    if (has_s1u_erab)
+                        break;
+                }
+
+                if (has_s1u_erab || !has_s11u_only) {
+                    r = s1ap_send_initial_context_setup_request(mme_ue);
+                    if (r != OGS_OK) {
+                        ogs_error("[%s] Cannot send Initial Context Setup "
+                                "Request for Service Request",
+                                mme_ue->imsi_bcd);
+                        break;
+                    }
+                } else {
+                    (void)mme_s11u_resume(enb_ue, mme_ue);
+                }
             }
             OGS_FSM_TRAN(s, &emm_state_registered);
             break;
@@ -1076,7 +1107,8 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
 
             ogs_debug("Uplink NAS Transport");
             ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
-            if (mme_self()->ntn.sms.enable &&
+            if (!MME_SGSAP_IS_CONNECTED(mme_ue) &&
+                mme_self()->ntn.sms.enable &&
                 mme_ntn_handle_uplink_nas_transport_sms(
                     mme_ue,
                     message->emm.uplink_nas_transport.

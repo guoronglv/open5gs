@@ -1,4 +1,4 @@
-subscriber_file: @build_configs_dir@/subscriber.yaml
+@subscriber_source@
 
 logger:
 

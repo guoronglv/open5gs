@@ -23,6 +23,7 @@
 #include "sbi-path.h"
 
 #include "gmm-build.h"
+#include "gmm-handler.h"
 
 int amf_nsmf_pdusession_handle_create_sm_context(
         amf_ue_t *amf_ue, ran_ue_t *ran_ue, amf_sess_t *sess,
@@ -390,6 +391,8 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                                 } else {
                                     AMF_UE_CLEAR_N2_TRANSFER(amf_ue,
                                             pdu_session_resource_setup_request);
+                                    if (!amf_ue->next.m_tmsi)
+                                        amf_ntn_sms_flush_ue(amf_ue);
                                 }
                             }
                         } else {
@@ -407,10 +410,14 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                         AMF_SESSION_SYNC_DONE(amf_ue,
                                 AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST)) {
                         r = nas_5gs_send_service_accept(amf_ue);
-                        if (r != OGS_OK)
+                        if (r != OGS_OK) {
                             ogs_error("[%s:%d] Cannot send Service Accept "
                                     "after SM context update",
                                     amf_ue->supi, sess->psi);
+                        } else {
+                            amf_ntn_notify_rat_change(amf_ue);
+                            amf_ntn_sms_flush_ue(amf_ue);
+                        }
 
                         AMF_UE_CLEAR_N2_TRANSFER(
                                 amf_ue, pdu_session_resource_setup_request);
@@ -1059,10 +1066,14 @@ int amf_nsmf_pdusession_handle_update_sm_context(
             if (AMF_SESSION_SYNC_DONE(amf_ue,
                         AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST)) {
                 r = nas_5gs_send_service_accept(amf_ue);
-                if (r != OGS_OK)
+                if (r != OGS_OK) {
                     ogs_error("[%s:%d] Cannot send Service Accept "
                             "after SM context update failure",
                             amf_ue->supi, sess->psi);
+                } else {
+                    amf_ntn_notify_rat_change(amf_ue);
+                    amf_ntn_sms_flush_ue(amf_ue);
+                }
 
                 /* Reactivation may have succeeded for other sessions. */
                 AMF_UE_CLEAR_N2_TRANSFER(
@@ -1266,6 +1277,8 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                     } else {
                         AMF_UE_CLEAR_N2_TRANSFER(
                                 amf_ue, pdu_session_resource_setup_request);
+                        if (!amf_ue->next.m_tmsi)
+                            amf_ntn_sms_flush_ue(amf_ue);
                     }
                 }
             } else {
@@ -1285,9 +1298,13 @@ int amf_nsmf_pdusession_handle_release_sm_context(
             AMF_SESSION_SYNC_DONE(amf_ue,
                 AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST)) {
             r = nas_5gs_send_service_accept(amf_ue);
-            if (r != OGS_OK)
+            if (r != OGS_OK) {
                 ogs_error("[%s] Cannot send Service Accept "
                         "after SM context release", amf_ue->supi);
+            } else {
+                amf_ntn_notify_rat_change(amf_ue);
+                amf_ntn_sms_flush_ue(amf_ue);
+            }
 
             AMF_UE_CLEAR_N2_TRANSFER(
                     amf_ue, pdu_session_resource_setup_request);
@@ -1386,8 +1403,12 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                             amf_ue->supi);
                     /* OGS_DONE: nothing left, nothing more to do here */
                     r = amf_sbi_send_de_registration_cleanup(amf_ue, state);
-                    if (r == OGS_DONE)
+                    if (r == OGS_DONE) {
+                        if (state == AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED)
+                            OGS_FSM_TRAN(&amf_ue->sm,
+                                    &gmm_state_ue_context_will_remove);
                         return OGS_OK;
+                    }
                     if (r != OGS_OK)
                         ogs_error("[%s] Cannot continue network-initiated "
                                 "de-registration in de-registered [%d]",
@@ -1425,8 +1446,12 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                      */
                     /* OGS_DONE: nothing left, nothing more to do here */
                     r = amf_sbi_send_de_registration_cleanup(amf_ue, state);
-                    if (r == OGS_DONE)
+                    if (r == OGS_DONE) {
+                        if (state == AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED)
+                            OGS_FSM_TRAN(&amf_ue->sm,
+                                    &gmm_state_ue_context_will_remove);
                         return OGS_OK;
+                    }
                     if (r != OGS_OK)
                         ogs_error("[%s] Cannot continue network-initiated "
                                 "de-registration in registered [%d]",

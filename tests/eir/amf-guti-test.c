@@ -461,6 +461,9 @@ static bool release_ue(abts_case *tc, ogs_socknode_t *ngap, test_ue_t *ue)
     return false;
 }
 
+#ifdef OGS_HAVE_MONGODB
+typedef bson_oid_t test_eir_id_t;
+
 static bool equipment_begin(abts_case *tc)
 {
     bson_error_t error;
@@ -476,7 +479,7 @@ static bool equipment_begin(abts_case *tc)
     return rv;
 }
 
-static bool equipment_record(abts_case *tc, bson_oid_t *id, const char *status)
+static bool equipment_record(abts_case *tc, test_eir_id_t *id, const char *status)
 {
     bson_error_t error;
     bson_t *query = BCON_NEW("_id", BCON_OID(id));
@@ -494,6 +497,27 @@ static bool equipment_record(abts_case *tc, bson_oid_t *id, const char *status)
     bson_destroy(query);
     return rv;
 }
+#else
+typedef int test_eir_id_t;
+
+static bool equipment_begin(abts_case *tc)
+{
+    bool rv = test_db_sqlite_eir_clear_pei(AMF_GUTI_TEST_PEI) == OGS_OK;
+    if (!rv)
+        ABTS_FAIL(tc, "Cannot clear SQLite AMF GUTI EIR record");
+    return rv;
+}
+
+static bool equipment_record(abts_case *tc, test_eir_id_t *id, const char *status)
+{
+    bool rv;
+    (void)id;
+    rv = test_db_sqlite_eir_set(AMF_GUTI_TEST_PEI, NULL, status, true) == OGS_OK;
+    if (!rv)
+        ABTS_FAIL(tc, "Cannot upsert SQLite AMF GUTI EIR record");
+    return rv;
+}
+#endif
 
 static ogs_pkbuf_t *bad_authentication_response(abts_case *tc, test_ue_t *ue)
 {
@@ -542,7 +566,7 @@ static void test_amf_case(abts_case *tc, void *data)
     test_bearer_t *old_flows[2] = { NULL, NULL }, *new_flow;
     ogs_socknode_t *ngap = NULL, *gtpu = NULL;
     ogs_pkbuf_t *container = NULL;
-    bson_oid_t equipment_id;
+    test_eir_id_t equipment_id;
     char msin[11];
 #if !HAVE_USRSCTP
     struct timeval timeout = { 5, 0 };
@@ -562,7 +586,11 @@ static void test_amf_case(abts_case *tc, void *data)
     subscriber = true;
     if (!equipment_begin(tc))
         goto cleanup;
+#ifdef OGS_HAVE_MONGODB
     bson_oid_init(&equipment_id, NULL);
+#else
+    equipment_id = 0;
+#endif
     equipment = true;
     if (!equipment_record(tc, &equipment_id, "WHITELISTED"))
         goto cleanup;
@@ -733,12 +761,17 @@ cleanup:
     if (gtpu)
         test_gtpu_close(gtpu);
     if (equipment) {
+#ifdef OGS_HAVE_MONGODB
         bson_error_t error;
         bson_t *query = BCON_NEW("_id", BCON_OID(&equipment_id));
         if (!mongoc_collection_delete_one(ogs_mongoc()->collection.eir,
                     query, NULL, NULL, &error))
             ABTS_FAIL(tc, error.message);
         bson_destroy(query);
+#else
+        if (test_db_sqlite_eir_remove(AMF_GUTI_TEST_PEI, NULL) != OGS_OK)
+            ABTS_FAIL(tc, "Cannot remove SQLite AMF GUTI EIR record");
+#endif
     }
     if (subscriber)
         ABTS_INT_EQUAL(tc, OGS_OK, test_db_remove_ue(victim));

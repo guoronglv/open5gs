@@ -17,6 +17,8 @@
 #include "ogs-dbi.h"
 
 #include "mme-event.h"
+#include "mme-gtp-path.h"
+#include "mme-path.h"
 #include "mme-timer.h"
 #include "mme-sm.h"
 #include "nas-path.h"
@@ -37,6 +39,7 @@
 #include "S1AP_PagingAttemptInformation.h"
 #include "S1AP_RerouteNASRequest.h"
 #include "S1AP_RetrieveUEInformation.h"
+#include "S1AP_UEContextResumeFailure.h"
 #include "S1AP_UEContextResumeRequest.h"
 #include "S1AP_UEContextResumeResponse.h"
 #include "S1AP_UEContextSuspendRequest.h"
@@ -53,6 +56,14 @@
 #define NAS_ESM_MSG_DATA_TRANSPORT      0xEB /* 235 */
 
 static ogs_time_t g_last_snapshot_us = 0;
+static bool g_had_authenticated_ue = false;
+static bool g_base_timers_captured = false;
+static ogs_time_t g_base_t3413_dur = 0;
+static ogs_time_t g_base_t3422_dur = 0;
+static ogs_time_t g_base_t3450_dur = 0;
+static ogs_time_t g_base_t3460_dur = 0;
+static ogs_time_t g_base_t3470_dur = 0;
+static ogs_time_t g_base_t3489_dur = 0;
 
 
 void mme_ntn_cfg_set_defaults(mme_ntn_cfg_t *cfg)
@@ -124,11 +135,14 @@ static bool yaml_bool(const char *v)
 
 int mme_ntn_parse_yaml_block(ogs_yaml_iter_t *ntn_iter, mme_ntn_cfg_t *cfg)
 {
+    unsigned i;
+
     if (!ntn_iter || !cfg)
         return OGS_OK;
 
     while (ogs_yaml_iter_next(ntn_iter)) {
         const char *k = ogs_yaml_iter_key(ntn_iter);
+        const char *v;
         if (!k)
             continue;
 
@@ -205,7 +219,7 @@ int mme_ntn_parse_yaml_block(ogs_yaml_iter_t *ntn_iter, mme_ntn_cfg_t *cfg)
             continue;
         }
 
-        const char *v = ogs_yaml_iter_value(ntn_iter);
+        v = ogs_yaml_iter_value(ntn_iter);
         if (!strcmp(k, "nbiot_cells") || !strcmp(k, "lte_cells")) {
             if (!ogs_access_tacs_parse(!strcmp(k, "nbiot_cells") ?
                     &cfg->nbiot_cells : &cfg->lte_cells, v, 0xfffffff))
@@ -300,7 +314,7 @@ int mme_ntn_parse_yaml_block(ogs_yaml_iter_t *ntn_iter, mme_ntn_cfg_t *cfg)
         ogs_error("Cell overrides must use explicit E-UTRAN Cell IDs");
         return OGS_ERROR;
     }
-    for (unsigned i = 0; i < cfg->nbiot_cells.count; i++) {
+    for (i = 0; i < cfg->nbiot_cells.count; i++) {
         if (ogs_access_tacs_match(&cfg->lte_cells, cfg->nbiot_cells.values[i])) {
             ogs_error("Cell %u configured for two RATs", cfg->nbiot_cells.values[i]);
             return OGS_ERROR;
@@ -311,15 +325,6 @@ int mme_ntn_parse_yaml_block(ogs_yaml_iter_t *ntn_iter, mme_ntn_cfg_t *cfg)
             ogs_access_parse_orbit(cfg->ntn_orbit) == OGS_ACCESS_GROUND) {
         ogs_error("Invalid mme.ntn.orbit [%s]", cfg->ntn_orbit);
         return OGS_ERROR;
-    }
-
-    /* Apply NTN RTT margin dynamically to MME NAS timers */
-    if (cfg->ntn_enabled && cfg->ntn_rtt_margin_s > 0) {
-        ogs_time_t margin = ogs_time_from_sec(cfg->ntn_rtt_margin_s);
-        mme_timer_cfg(MME_TIMER_T3413)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3450)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3460)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3470)->duration += margin;
     }
 
     return OGS_OK;
@@ -377,24 +382,53 @@ static int t6a_mt_deliver_cb(
 {
     char imsi_bcd[16];
     mme_ue_t *mme_ue;
+    uint8_t target_ebi = ebi ? ebi : 5;
+
+    (void)user_data;
+    if (!payload || payload_len == 0 || payload_len > 1600)
+        return -1;
+
+    ogs_snprintf(imsi_bcd, sizeof(imsi_bcd), "%015llu",
+            (unsigned long long)imsi);
+    mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
+    if (!mme_ue || !SECURITY_CONTEXT_IS_VALID(mme_ue))
+        return -1;
+
+    if (ECM_IDLE(mme_ue)) {
+        if (payload_len > sizeof(mme_ue->ciot.pending_mt_nidd))
+            return -1;
+        memcpy(mme_ue->ciot.pending_mt_nidd, payload, payload_len);
+        mme_ue->ciot.pending_mt_nidd_len = (uint16_t)payload_len;
+        mme_ue->ciot.pending_mt_nidd_ebi = target_ebi;
+        if (!MME_PAGING_ONGOING(mme_ue)) {
+            MME_STORE_PAGING_INFO(
+                    mme_ue, MME_PAGING_TYPE_CIOT_CP_DATA, 0);
+        }
+        if (mme_ntn_send_paging(mme_ue, S1AP_CNDomain_ps) == OGS_OK)
+            return 1; /* buffered + paged */
+        mme_ue->ciot.pending_mt_nidd_len = 0;
+        mme_ue->ciot.pending_mt_nidd_ebi = 0;
+        return -1;
+    }
+
+    return mme_ciot_send_esm(
+            mme_ue, target_ebi, payload, payload_len) ? 0 : -1;
+}
+
+static int mme_sms_ue_presence_cb(uint64_t imsi, void *user_data)
+{
+    char imsi_bcd[16];
+    mme_ue_t *mme_ue;
 
     (void)user_data;
     ogs_snprintf(imsi_bcd, sizeof(imsi_bcd), "%015llu",
             (unsigned long long)imsi);
     mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
     if (!mme_ue)
-        return -1;
-
-    if (ECM_IDLE(mme_ue)) {
-        MME_STORE_PAGING_INFO(mme_ue,
-                MME_PAGING_TYPE_DOWNLINK_DATA_NOTIFICATION, ebi);
-        if (mme_ntn_send_paging(mme_ue, S1AP_CNDomain_ps) == OGS_OK)
-            return 1; /* buffered + paged */
-        return -1;
-    }
-
-    return mme_ciot_send_esm(
-            mme_ue, ebi ? ebi : 5, payload, payload_len) ? 0 : -1;
+        return 0;
+    if (ECM_IDLE(mme_ue))
+        return 1;
+    return 2;
 }
 
 static bool sms_send_cp_cb(
@@ -416,8 +450,11 @@ static bool sms_send_cp_cb(
         return false;
 
     if (ECM_IDLE(mme_ue)) {
-        MME_STORE_PAGING_INFO(mme_ue, MME_PAGING_TYPE_SMS_SERVICE, 0);
-        mme_ntn_send_paging(mme_ue, S1AP_CNDomain_ps);
+        if (!MME_PAGING_ONGOING(mme_ue)) {
+            MME_STORE_PAGING_INFO(
+                    mme_ue, MME_PAGING_TYPE_CIOT_CP_DATA, 0);
+        }
+        (void)mme_ntn_send_paging(mme_ue, S1AP_CNDomain_ps);
         return false; /* Keep queued in sms_nas pending list until UE connects */
     }
 
@@ -472,7 +509,10 @@ static void save_warm_snapshot(void)
         if (MME_UE_HAVE_IMSI(mme_ue) && SECURITY_CONTEXT_IS_VALID(mme_ue))
             total++;
     }
+    if (total == 0 && !g_had_authenticated_ue)
+        return;
     if (total > 0) {
+        g_had_authenticated_ue = true;
         recs = ogs_calloc(total, sizeof(*recs));
         if (!recs)
             return;
@@ -503,7 +543,12 @@ static void save_warm_snapshot(void)
             if (sess && sess->session && sess->session->name) {
                 ogs_cpystrn(recs[idx].apn, sess->session->name,
                         sizeof(recs[idx].apn));
-                recs[idx].ue_ipv4 = sess->paa.addr;
+                if (!sess->ciot_non_ip) {
+                    if (sess->paa.session_type == OGS_PDU_SESSION_TYPE_IPV4V6)
+                        recs[idx].ue_ipv4 = sess->paa.both.addr;
+                    else if (sess->paa.session_type == OGS_PDU_SESSION_TYPE_IPV4)
+                        recs[idx].ue_ipv4 = sess->paa.addr;
+                }
             }
             idx++;
         }
@@ -518,22 +563,35 @@ static void save_warm_snapshot(void)
 int mme_ntn_runtime_open(void)
 {
     mme_ntn_cfg_t *cfg = &mme_self()->ntn;
+    ogs_time_t margin;
 
     if (mme_s11u_open(cfg->s11u_addr) != OGS_OK)
         return OGS_ERROR;
 
-    if (!cfg->sms.sip_alt_nas_port && cfg->sms.sip_bind_port == 5090)
+    g_had_authenticated_ue = false;
+
+    if (ogs_global_conf()->parameter.no_amf)
+        cfg->sms.sip_alt_nas_port = 0;
+    else if (!cfg->sms.sip_alt_nas_port && cfg->sms.sip_bind_port == 5090)
         cfg->sms.sip_alt_nas_port = 5091; /* Pair with 5G AMF NAS SMS bridge */
 
-    if (cfg->ntn_enabled && cfg->ntn_rtt_margin_s > 0) {
-        ogs_time_t margin = ogs_time_from_sec(cfg->ntn_rtt_margin_s);
-        mme_timer_cfg(MME_TIMER_T3413)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3422)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3450)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3460)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3470)->duration += margin;
-        mme_timer_cfg(MME_TIMER_T3489)->duration += margin;
+    if (!g_base_timers_captured) {
+        g_base_t3413_dur = mme_timer_cfg(MME_TIMER_T3413)->duration;
+        g_base_t3422_dur = mme_timer_cfg(MME_TIMER_T3422)->duration;
+        g_base_t3450_dur = mme_timer_cfg(MME_TIMER_T3450)->duration;
+        g_base_t3460_dur = mme_timer_cfg(MME_TIMER_T3460)->duration;
+        g_base_t3470_dur = mme_timer_cfg(MME_TIMER_T3470)->duration;
+        g_base_t3489_dur = mme_timer_cfg(MME_TIMER_T3489)->duration;
+        g_base_timers_captured = true;
     }
+    margin = (cfg->ntn_enabled && cfg->ntn_rtt_margin_s > 0) ?
+        ogs_time_from_sec(cfg->ntn_rtt_margin_s) : 0;
+    mme_timer_cfg(MME_TIMER_T3413)->duration = g_base_t3413_dur + margin;
+    mme_timer_cfg(MME_TIMER_T3422)->duration = g_base_t3422_dur + margin;
+    mme_timer_cfg(MME_TIMER_T3450)->duration = g_base_t3450_dur + margin;
+    mme_timer_cfg(MME_TIMER_T3460)->duration = g_base_t3460_dur + margin;
+    mme_timer_cfg(MME_TIMER_T3470)->duration = g_base_t3470_dur + margin;
+    mme_timer_cfg(MME_TIMER_T3489)->duration = g_base_t3489_dur + margin;
 
     ogs_ciot_init();
     /*
@@ -548,6 +606,7 @@ int mme_ntn_runtime_open(void)
     }
     ogs_scef_t6a_init(&cfg->t6a, t6a_mt_deliver_cb, NULL, NULL, true);
     ogs_sms_nas_init(&cfg->sms, sms_send_cp_cb, NULL, true);
+    ogs_sms_nas_set_presence_cb(mme_sms_ue_presence_cb);
     restore_warm_snapshot();
     mme_ntn_admin_open();
     g_last_snapshot_us = ogs_get_monotonic_time();
@@ -591,16 +650,29 @@ void mme_ntn_periodic_tick(void)
     }
 }
 
+ogs_cp_rohc_engine_t *mme_ntn_rohc_for_ebi(mme_ue_t *mme_ue, uint8_t ebi)
+{
+    uint8_t slot;
+    if (!mme_ue)
+        return NULL;
+    slot = (ebi >= 5 && ebi <= 15) ? (uint8_t)(ebi & 0x0Fu) : 5u;
+    return &mme_ue->ciot.rohc_by_ebi[slot];
+}
+
 void mme_ntn_ue_init(mme_ue_t *mme_ue)
 {
     mme_ntn_cfg_t *cfg = &mme_self()->ntn;
+    int i;
+
     if (!mme_ue)
         return;
 
     memset(&mme_ue->ciot, 0, sizeof(mme_ue->ciot));
     if (cfg->rohc_enable) {
-        ogs_cp_rohc_configure(&mme_ue->ciot.rohc,
-                OGS_ROHC_SUPPORTED_MASK, cfg->rohc_max_cid);
+        for (i = 0; i < 16; i++) {
+            ogs_cp_rohc_configure(&mme_ue->ciot.rohc_by_ebi[i],
+                    OGS_ROHC_SUPPORTED_MASK, cfg->rohc_max_cid);
+        }
     }
     if (cfg->splmn_rate_ctrl_ul > 0) {
         ogs_ciot_rate_limiter_configure(
@@ -617,11 +689,29 @@ void mme_ntn_ue_cleanup(mme_ue_t *mme_ue)
 {
     if (!mme_ue)
         return;
+    memset(mme_ue->ciot.pending_mt_nidd, 0,
+            sizeof(mme_ue->ciot.pending_mt_nidd));
+    mme_ue->ciot.pending_mt_nidd_len = 0;
+    mme_ue->ciot.pending_mt_nidd_ebi = 0;
     if (MME_UE_HAVE_IMSI(mme_ue) && mme_ue->ciot.is_non_ip) {
         uint64_t imsi = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
         if (imsi != 0)
             ogs_scef_t6a_release_session(imsi, 0);
     }
+}
+
+ogs_time_t mme_ntn_mobile_reachable_duration(const mme_ue_t *mme_ue)
+{
+    uint32_t t3412_s = mme_self()->time.t3412.value;
+    uint32_t eff_s = t3412_s;
+
+    if (mme_ue && mme_ue->ciot.psm_grant.psm_granted) {
+        if (mme_ue->ciot.psm_grant.t3412_ext_s == OGS_CIOT_TIMER_DEACTIVATED)
+            return 0;
+        if (mme_ue->ciot.psm_grant.t3412_ext_s > t3412_s)
+            eff_s = mme_ue->ciot.psm_grant.t3412_ext_s;
+    }
+    return ogs_time_from_sec(eff_s + 240);
 }
 
 uint8_t mme_ntn_select_gtp2_rat_type(const mme_ue_t *mme_ue)
@@ -1122,7 +1212,7 @@ void mme_ntn_handle_enb_cp_relocation_indication(
     mme_ue->e_cgi.cell_id = cell_id;
     mme_ue->last_enb_id = target_enb->enb_id;
     mme_ue->last_enb_id_presence = target_enb->enb_id_presence;
-    mme_ue->ue_location_timestamp = ogs_get_monotonic_time();
+    mme_ue->ue_location_timestamp = ogs_time_now();
 
     /* Notify source LEO eNB with MME CP Relocation Indication (Procedure 61) */
     if (old_enb && old_enb != target_enb) {
@@ -1226,12 +1316,31 @@ void mme_ntn_handle_ue_context_suspend_request(
     if (!mme_id || !enb_id)
         return;
     enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*mme_id);
-    if (!enb_ue || enb_ue->enb_ue_s1ap_id != *enb_id)
+    if (!enb_ue || enb_ue->enb_id != enb->id ||
+        enb_ue->enb_ue_s1ap_id != *enb_id)
         return;
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (mme_ue) {
+        mme_sess_t *sess = NULL;
+        mme_bearer_t *bearer = NULL;
+
         mme_ue->ciot.up_context_suspended = true;
+        mme_ue->ciot.suspended_mme_ue_s1ap_id = enb_ue->mme_ue_s1ap_id;
+        if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
+            (void)mme_gtp_send_release_access_bearers_request(enb_ue, mme_ue);
+        }
+        ogs_list_for_each(&mme_ue->sess_list, sess) {
+            ogs_list_for_each(&sess->bearer_list, bearer) {
+                CLEAR_ENB_S1U_PATH(bearer);
+            }
+        }
+        mme_s11u_abort(mme_ue);
         mme_ntn_ue_enter_idle(mme_ue);
+        if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_registered)) {
+            ogs_time_t dur = mme_ntn_mobile_reachable_duration(mme_ue);
+            if (dur > 0)
+                ogs_timer_start(mme_ue->t_mobile_reachable.timer, dur);
+        }
     }
 
     memset(&tx, 0, sizeof(tx));
@@ -1270,6 +1379,69 @@ void mme_ntn_handle_ue_context_suspend_request(
     enb_ue_remove(enb_ue);
 }
 
+static void send_ue_context_resume_failure(
+        mme_enb_t *enb,
+        S1AP_MME_UE_S1AP_ID_t mme_id,
+        S1AP_ENB_UE_S1AP_ID_t enb_id,
+        S1AP_Cause_PR group,
+        long cause_val)
+{
+    S1AP_S1AP_PDU_t tx;
+    S1AP_UnsuccessfulOutcome_t *uo;
+    S1AP_UEContextResumeFailure_t *fail;
+    S1AP_UEContextResumeFailureIEs_t *fie;
+    ogs_pkbuf_t *outbuf;
+
+    if (!enb)
+        return;
+
+    memset(&tx, 0, sizeof(tx));
+    tx.present = S1AP_S1AP_PDU_PR_unsuccessfulOutcome;
+    uo = CALLOC(1, sizeof(*uo));
+    tx.choice.unsuccessfulOutcome = uo;
+    uo->procedureCode = S1AP_ProcedureCode_id_UEContextResume;
+    uo->criticality = S1AP_Criticality_reject;
+    uo->value.present =
+        S1AP_UnsuccessfulOutcome__value_PR_UEContextResumeFailure;
+    fail = CALLOC(1, sizeof(*fail));
+    uo->value.choice.UEContextResumeFailure = fail;
+    fail->protocolIEs = ogs_asn_calloc_protocol_ies(
+            &asn_DEF_S1AP_UEContextResumeFailure);
+
+    fie = CALLOC(1, sizeof(*fie));
+    ASN_SEQUENCE_ADD(fail->protocolIEs, fie);
+    fie->id = S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID;
+    fie->criticality = S1AP_Criticality_ignore;
+    fie->value.present =
+        S1AP_UEContextResumeFailureIEs__value_PR_MME_UE_S1AP_ID;
+    fie->value.choice.MME_UE_S1AP_ID =
+        CALLOC(1, sizeof(S1AP_MME_UE_S1AP_ID_t));
+    *fie->value.choice.MME_UE_S1AP_ID = mme_id;
+
+    fie = CALLOC(1, sizeof(*fie));
+    ASN_SEQUENCE_ADD(fail->protocolIEs, fie);
+    fie->id = S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID;
+    fie->criticality = S1AP_Criticality_ignore;
+    fie->value.present =
+        S1AP_UEContextResumeFailureIEs__value_PR_ENB_UE_S1AP_ID;
+    fie->value.choice.ENB_UE_S1AP_ID =
+        CALLOC(1, sizeof(S1AP_ENB_UE_S1AP_ID_t));
+    *fie->value.choice.ENB_UE_S1AP_ID = enb_id;
+
+    fie = CALLOC(1, sizeof(*fie));
+    ASN_SEQUENCE_ADD(fail->protocolIEs, fie);
+    fie->id = S1AP_ProtocolIE_ID_id_Cause;
+    fie->criticality = S1AP_Criticality_ignore;
+    fie->value.present = S1AP_UEContextResumeFailureIEs__value_PR_Cause;
+    fie->value.choice.Cause = CALLOC(1, sizeof(S1AP_Cause_t));
+    fie->value.choice.Cause->present = group;
+    fie->value.choice.Cause->choice.radioNetwork = cause_val;
+
+    outbuf = ogs_s1ap_encode(&tx);
+    if (outbuf)
+        s1ap_send_to_enb(enb, outbuf, S1AP_NON_UE_SIGNALLING);
+}
+
 void mme_ntn_handle_ue_context_resume_request(
         mme_enb_t *enb, S1AP_S1AP_PDU_t *pdu)
 {
@@ -1278,7 +1450,7 @@ void mme_ntn_handle_ue_context_resume_request(
     S1AP_MME_UE_S1AP_ID_t *mme_id = NULL;
     S1AP_ENB_UE_S1AP_ID_t *enb_id = NULL;
     enb_ue_t *enb_ue;
-    mme_ue_t *mme_ue = NULL;
+    mme_ue_t *mme_ue = NULL, *cand = NULL;
     S1AP_S1AP_PDU_t tx;
     S1AP_SuccessfulOutcome_t *so;
     S1AP_UEContextResumeResponse_t *rsp;
@@ -1304,20 +1476,42 @@ void mme_ntn_handle_ue_context_resume_request(
     if (!mme_id || !enb_id)
         return;
 
+    ogs_list_for_each(&mme_self()->mme_ue_list, cand) {
+        if (cand->ciot.up_context_suspended &&
+            cand->ciot.suspended_mme_ue_s1ap_id == (uint32_t)*mme_id &&
+            ECM_IDLE(cand)) {
+            mme_ue = cand;
+            break;
+        }
+    }
+    if (!mme_ue) {
+        send_ue_context_resume_failure(
+                enb, *mme_id, *enb_id,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        return;
+    }
+
     enb_ue = enb_ue_find_by_enb_ue_s1ap_id(enb, *enb_id);
+    if (enb_ue && enb_ue->mme_ue_id != OGS_INVALID_POOL_ID &&
+        enb_ue->mme_ue_id != mme_ue->id) {
+        send_ue_context_resume_failure(
+                enb, *mme_id, *enb_id,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_enb_ue_s1ap_id);
+        return;
+    }
     if (!enb_ue)
         enb_ue = enb_ue_add(enb, *enb_id);
     if (!enb_ue)
         return;
 
-    ogs_list_for_each(&mme_self()->mme_ue_list, mme_ue) {
-        if (mme_ue->ciot.up_context_suspended) {
-            enb_ue_associate_mme_ue(enb_ue, mme_ue);
-            mme_ue->ciot.up_context_suspended = false;
-            mme_ntn_ue_on_connected(mme_ue);
-            break;
-        }
-    }
+    enb_ue_associate_mme_ue(enb_ue, mme_ue);
+    mme_ue->ciot.up_context_suspended = false;
+    mme_ue->ciot.suspended_mme_ue_s1ap_id = 0;
+    CLEAR_MME_UE_TIMER(mme_ue->t_mobile_reachable);
+    CLEAR_MME_UE_TIMER(mme_ue->t_implicit_detach);
+    mme_ntn_ue_on_connected(mme_ue);
 
     memset(&tx, 0, sizeof(tx));
     tx.present = S1AP_S1AP_PDU_PR_successfulOutcome;
@@ -1363,7 +1557,8 @@ void mme_ntn_ue_enter_idle(mme_ue_t *mme_ue)
 {
     if (!mme_ue)
         return;
-    if (mme_ue->ciot.psm_grant.psm_granted) {
+    if (mme_ue->ciot.psm_grant.psm_granted &&
+        mme_ue->ciot.psm_grant.t3324_s != OGS_CIOT_TIMER_DEACTIVATED) {
         mme_ue->ciot.psm_unreachable_from_us =
             ogs_get_monotonic_time() +
             ogs_time_from_sec(mme_ue->ciot.psm_grant.t3324_s);
@@ -1376,8 +1571,26 @@ void mme_ntn_ue_on_connected(mme_ue_t *mme_ue)
 {
     if (!mme_ue)
         return;
+    if (SECURITY_CONTEXT_IS_VALID(mme_ue))
+        g_had_authenticated_ue = true;
     mme_ue->ciot.psm_unreachable_from_us = 0;
     mme_ue->ciot.dl_buffered_in_psm = false;
+    if (mme_ue->paging.type == MME_PAGING_TYPE_CIOT_CP_DATA)
+        MME_CLEAR_PAGING_INFO(mme_ue);
+    if (mme_ue->ciot.pending_mt_nidd_len > 0 && ECM_CONNECTED(mme_ue)) {
+        uint16_t plen = mme_ue->ciot.pending_mt_nidd_len;
+        uint8_t pebi = mme_ue->ciot.pending_mt_nidd_ebi ?
+            mme_ue->ciot.pending_mt_nidd_ebi : 5;
+        mme_ue->ciot.pending_mt_nidd_len = 0;
+        mme_ue->ciot.pending_mt_nidd_ebi = 0;
+        if (!mme_ciot_send_esm(
+                mme_ue, pebi, mme_ue->ciot.pending_mt_nidd, plen)) {
+            mme_ue->ciot.pending_mt_nidd_len = plen;
+            mme_ue->ciot.pending_mt_nidd_ebi = pebi;
+        }
+    }
+    /* Callers invoke this only once the UE is connected; the SMS callback
+     * re-checks the S1 context itself and re-queues when it is gone. */
     if (MME_UE_HAVE_IMSI(mme_ue)) {
         uint64_t imsi = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
         if (imsi != 0)
@@ -1713,7 +1926,10 @@ bool mme_ciot_send_ip(mme_ue_t *ue, mme_sess_t *sess, mme_bearer_t *bearer,
     const uint8_t *v4 = NULL, *v6 = NULL;
     uint8_t decoded[2048], packet[8 + sizeof(decoded)];
     size_t decoded_len = 0, n;
-    if (!bearer->sgw_s11u_teid || !len || len > sizeof(decoded))
+    ogs_cp_rohc_engine_t *rohc;
+
+    if (!ue || !sess || !bearer || !data ||
+        !bearer->sgw_s11u_teid || !len || len > sizeof(decoded))
         return false;
     switch (sess->paa.session_type) {
     case OGS_PDU_SESSION_TYPE_IPV4:
@@ -1731,14 +1947,37 @@ bool mme_ciot_send_ip(mme_ue_t *ue, mme_sess_t *sess, mme_bearer_t *bearer,
     }
     n = ciot_build_gpdu(packet, sizeof(packet), bearer->sgw_s11u_teid,
             data, len, v4, v6);
-    if (!n && mme_self()->ntn.rohc_enable &&
-        ogs_cp_rohc_decompress(&ue->ciot.rohc, data, len,
-            decoded, sizeof(decoded), &decoded_len))
-        n = ciot_build_gpdu(packet, sizeof(packet), bearer->sgw_s11u_teid,
-                decoded, decoded_len, v4, v6);
+    rohc = mme_ntn_rohc_for_ebi(ue, bearer->ebi);
+    if (!n && mme_self()->ntn.rohc_enable && rohc && rohc->enabled) {
+        uint8_t ver = data[0] >> 4;
+        bool raw_ip_without_cid0 =
+            (ver == 4 || ver == 6) && !rohc->decomp_ctx[0].valid;
+        if (!raw_ip_without_cid0 &&
+            ogs_cp_rohc_decompress(rohc, data, len,
+                decoded, sizeof(decoded), &decoded_len)) {
+            n = ciot_build_gpdu(packet, sizeof(packet), bearer->sgw_s11u_teid,
+                    decoded, decoded_len, v4, v6);
+        }
+    }
     if (!n)
         return false;
     return mme_s11u_send(bearer, packet, n);
+}
+
+static void mme_ntn_release_s1_for_rai(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
+{
+    if (!enb_ue || !mme_ue)
+        return;
+    if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
+        enb_ue->relcause.group = S1AP_Cause_PR_nas;
+        enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
+        mme_send_release_access_bearer_or_ue_context_release(enb_ue);
+    } else {
+        mme_ntn_ue_enter_idle(mme_ue);
+        s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
+                S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+    }
 }
 
 static bool handle_esm_data_transport_payload(
@@ -1811,10 +2050,7 @@ static bool handle_esm_data_transport_payload(
     if (rai == 0x01 && defer_release)
         *defer_release = true;
     else if (rai == 0x01 && enb_ue) {
-        mme_ntn_ue_enter_idle(mme_ue);
-        s1ap_send_ue_context_release_command(
-                enb_ue, S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
-                S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+        mme_ntn_release_s1_for_rai(enb_ue, mme_ue);
     }
     return true;
 }
@@ -1856,6 +2092,9 @@ bool mme_ntn_handle_raw_nas_ciot(
          */
         size_t pos = 3;
         bool release = false;
+        mme_ue->integrity_verified = true;
+        if (mme_ue->paging.type == MME_PAGING_TYPE_CIOT_CP_DATA)
+            MME_CLEAR_PAGING_INFO(mme_ue);
         mme_ntn_ue_on_connected(mme_ue);
         CLEAR_MME_UE_TIMER(mme_ue->t3413);
         if (!mme_s11u_resume(enb_ue, mme_ue)) {
@@ -1908,10 +2147,7 @@ bool mme_ntn_handle_raw_nas_ciot(
                     return true;
                 }
             }
-            mme_ntn_ue_enter_idle(mme_ue);
-            s1ap_send_ue_context_release_command(enb_ue, S1AP_Cause_PR_nas,
-                    S1AP_CauseNas_normal_release,
-                    S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
+            mme_ntn_release_s1_for_rai(enb_ue, mme_ue);
         }
         return true;
     }
@@ -2011,17 +2247,27 @@ void mme_ntn_populate_attach_accept(
         acc->additional_update_result.additional_update_result_value = 2;
     }
 
+    if (SECURITY_CONTEXT_IS_VALID(mme_ue))
+        g_had_authenticated_ue = true;
+
     if (mme_ue->ciot.psm_grant.psm_granted) {
+        uint8_t t3324_b = (mme_ue->ciot.psm_grant.t3324_ie ||
+                mme_ue->ciot.psm_grant.t3324_s == 0) ?
+            mme_ue->ciot.psm_grant.t3324_ie :
+            ogs_ciot_encode_gprs_timer2_s(mme_ue->ciot.psm_grant.t3324_s);
+        uint8_t t3412_b = (mme_ue->ciot.psm_grant.t3412_ext_ie ||
+                mme_ue->ciot.psm_grant.t3412_ext_s == 0) ?
+            mme_ue->ciot.psm_grant.t3412_ext_ie :
+            ogs_ciot_encode_gprs_timer3_s(mme_ue->ciot.psm_grant.t3412_ext_s);
+
         acc->presencemask |= OGS_NAS_EPS_ATTACH_ACCEPT_T3324_VALUE_PRESENT;
         acc->t3324_value.length = 1;
-        acc->t3324_value.t = byte_to_gprs_timer_struct(
-                ogs_ciot_encode_gprs_timer2_s(mme_ue->ciot.psm_grant.t3324_s));
+        acc->t3324_value.t = byte_to_gprs_timer_struct(t3324_b);
 
         acc->presencemask |=
             OGS_NAS_EPS_ATTACH_ACCEPT_T3412_EXTENDED_VALUE_PRESENT;
         acc->t3412_extended_value.length = 1;
-        acc->t3412_extended_value.t = byte_to_gprs_timer_struct(
-                ogs_ciot_encode_gprs_timer3_s(mme_ue->ciot.psm_grant.t3412_ext_s));
+        acc->t3412_extended_value.t = byte_to_gprs_timer_struct(t3412_b);
     }
 
     if (mme_ue->ciot.psm_grant.edrx_granted) {
@@ -2085,17 +2331,24 @@ void mme_ntn_populate_tau_accept(
     acc->eps_network_feature_support.control_plane_ciot_eps_optimization =
         mme_self()->ntn.s11u_addr[0] != 0 || mme_self()->ntn.t6a.enable;
     if (mme_ue->ciot.psm_grant.psm_granted) {
+        uint8_t t3324_b = (mme_ue->ciot.psm_grant.t3324_ie ||
+                mme_ue->ciot.psm_grant.t3324_s == 0) ?
+            mme_ue->ciot.psm_grant.t3324_ie :
+            ogs_ciot_encode_gprs_timer2_s(mme_ue->ciot.psm_grant.t3324_s);
+        uint8_t t3412_b = (mme_ue->ciot.psm_grant.t3412_ext_ie ||
+                mme_ue->ciot.psm_grant.t3412_ext_s == 0) ?
+            mme_ue->ciot.psm_grant.t3412_ext_ie :
+            ogs_ciot_encode_gprs_timer3_s(mme_ue->ciot.psm_grant.t3412_ext_s);
+
         acc->presencemask |=
             OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT_T3324_VALUE_PRESENT;
         acc->t3324_value.length = 1;
-        acc->t3324_value.t = byte_to_gprs_timer_struct(
-                ogs_ciot_encode_gprs_timer2_s(mme_ue->ciot.psm_grant.t3324_s));
+        acc->t3324_value.t = byte_to_gprs_timer_struct(t3324_b);
 
         acc->presencemask |=
             OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT_T3412_EXTENDED_VALUE_PRESENT;
         acc->t3412_extended_value.length = 1;
-        acc->t3412_extended_value.t = byte_to_gprs_timer_struct(
-                ogs_ciot_encode_gprs_timer3_s(mme_ue->ciot.psm_grant.t3412_ext_s));
+        acc->t3412_extended_value.t = byte_to_gprs_timer_struct(t3412_b);
     }
 
     if (mme_ue->ciot.psm_grant.edrx_granted) {

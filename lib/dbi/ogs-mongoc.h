@@ -33,7 +33,8 @@
 #error "No supported mongoc header found"
 #endif
 #else
-typedef struct _bson_t { int dummy; } bson_t;
+/* Opaque without libbson; tests/common/test-bson.h completes it */
+typedef struct _bson_t bson_t;
 typedef struct _bson_iter_t { int dummy; } bson_iter_t;
 #endif
 

@@ -19,6 +19,7 @@ template values in Web NMS form so the console always shows what is running.
 Python 3.6+, standard library only.
 """
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -163,10 +164,14 @@ SCALARS = (
     ("mme.edrx_max_ptw_idx", ("mme", "ntn", "psm", "edrx_max_ptw_idx"), "int", True),
     ("mme.scef_enable", ("mme", "ntn", "scef", "enable"), "bool", True),
     ("mme.scef_transport", ("mme", "ntn", "scef", "transport"), "str", True),
+    ("mme.scef_origin_host", ("mme", "ntn", "scef", "origin_host"), "str", True),
+    ("mme.scef_origin_realm", ("mme", "ntn", "scef", "origin_realm"), "str", True),
     ("mme.scef_bind_addr", ("mme", "ntn", "scef", "bind_addr"), "str", True),
     ("mme.scef_bind_port", ("mme", "ntn", "scef", "bind_port"), "int", True),
     ("mme.scef_peer_addr", ("mme", "ntn", "scef", "peer_addr"), "str", True),
     ("mme.scef_peer_port", ("mme", "ntn", "scef", "peer_port"), "int", True),
+    ("metrics.bind_addr", ("mme", "ntn", "admin_bind_addr"), "str", True),
+    ("metrics.port", ("mme", "ntn", "admin_port"), "int", True),
     ("amf.amf_name", ("amf", "amf_name"), "str", False),
     ("amf.region", ("amf", "guami", "amf_id", "region"), "int", False),
     ("amf.set", ("amf", "guami", "amf_id", "set"), "int", False),
@@ -178,6 +183,7 @@ SCALARS = (
     ("amf.nas_sms_enable", ("amf", "ntn", "sms", "enable"), "bool", True),
     ("spgw.inter_apn_isolation", ("upf", "ntn", "inter_apn_isolation"), "bool", True),
     ("spgw.default_ue_isolation", ("upf", "ntn", "default_ue_isolation"), "bool", True),
+    ("spgw.strict_apn_match", ("upf", "ntn", "strict_apn_match"), "bool", True),
 )
 
 IMS_DEFAULTS = {
@@ -312,6 +318,97 @@ def _isolated_apns(lines):
     return names
 
 
+def _reconstruct_subnet(gateway, capacity):
+    gw = ipaddress.IPv4Address(str(gateway).strip())
+    cap = int(capacity)
+    for prefix in range(24, 7, -1):
+        net = ipaddress.ip_network("%s/%d" % (gw, prefix), strict=False)
+        if net.network_address < gw and int(gw) + cap < int(net.broadcast_address):
+            return net
+    raise ValueError("invalid SGi pool: %s / %s" % (gateway, capacity))
+
+
+def _parse_apn_profiles(raw):
+    out = []
+    if not raw:
+        return out
+    for item in raw.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        c1 = item.find(":")
+        if c1 <= 0:
+            continue
+        c2 = item.find(":", c1 + 1)
+        name = item[:c1].strip()
+        cidr = (item[c1 + 1:] if c2 == -1 else item[c1 + 1:c2]).strip()
+        rest = "" if c2 == -1 else item[c2 + 1:].strip()
+        try:
+            net = ipaddress.IPv4Network(cidr, strict=False)
+        except ValueError:
+            continue
+        isolate = False
+        rest_no_iso = rest
+        while rest_no_iso:
+            m = re.search(r"(?:^|:)(isolate(?:_ues)?=([^:]+))(?=:|$)", rest_no_iso, flags=re.IGNORECASE)
+            if not m:
+                break
+            kv = m.group(2).strip().lower()
+            isolate = kv in ("1", "true", "yes", "on")
+            sidx, eidx = m.start(1), m.end(1)
+            if sidx > 0 and rest_no_iso[sidx - 1] == ":":
+                sidx -= 1
+            elif eidx < len(rest_no_iso) and rest_no_iso[eidx] == ":":
+                eidx += 1
+            rest_no_iso = (rest_no_iso[:sidx] + rest_no_iso[eidx:]).strip()
+        v6_net = None
+        if rest_no_iso:
+            v6_tok = rest_no_iso[5:].strip() if rest_no_iso.lower().startswith("ipv6=") else rest_no_iso.strip()
+            try:
+                v6_net = ipaddress.IPv6Network(v6_tok if "/" in v6_tok else v6_tok + "/64", strict=False)
+            except ValueError:
+                v6_net = None
+        out.append({"dnn": name, "net": net, "v6_net": v6_net, "isolate": isolate})
+    return out
+
+
+def _replace_nf_subblock(lines, nf, subkey, new_sub_lines):
+    nf_idx = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^%s:\s*$" % re.escape(nf), ln):
+            nf_idx = i
+            break
+    if nf_idx is None:
+        return False
+    nf_end = len(lines)
+    for i in range(nf_idx + 1, len(lines)):
+        if lines[i].strip() and not lines[i].startswith(" ") and not lines[i].startswith("#"):
+            nf_end = i
+            break
+    sub_idx = _find(lines, nf_idx + 1, nf_end, subkey)
+    if sub_idx is None:
+        return False
+    sub_end = _block_end(lines, sub_idx, nf_end)
+    lines[sub_idx:sub_end] = new_sub_lines
+    return True
+
+
+def _replace_upf_isolated_apns(lines, names):
+    idx, _s, _e, _d = _walk(lines, ("upf", "ntn", "isolated_apns"))
+    if idx is None:
+        ntn_idx, _s2, _e2, _d2 = _walk(lines, ("upf", "ntn"))
+        if ntn_idx is None:
+            return False
+        ntn_end = _block_end(lines, ntn_idx, len(lines))
+        block = ["    isolated_apns:\n"] + ["      - %s\n" % n for n in names]
+        lines[ntn_end:ntn_end] = block
+        return True
+    end = _block_end(lines, idx, len(lines))
+    block = ["    isolated_apns:\n"] + ["      - %s\n" % n for n in names] if names else ["    isolated_apns: []\n"]
+    lines[idx:end] = block
+    return True
+
+
 def derive_domain(s):
     dom = (s.get("ims.domain") or "").strip()
     if dom:
@@ -375,8 +472,13 @@ def dump_defaults(template_text):
     s1ap = yaml_get(lines, ("mme", "s1ap", "server", "address"))
     if s1ap:
         d["mme.mme_bind_addr"] = s1ap
-    gtpu = yaml_get(lines, ("upf", "gtpu", "server", "address")) or yaml_get(
-        lines, ("sgwu", "gtpu", "server", "address"))
+    is_4g_only = _bool(yaml_get(lines, ("global", "parameter", "no_amf")) or "false")
+    if is_4g_only:
+        gtpu = yaml_get(lines, ("sgwu", "gtpu", "server", "address")) or yaml_get(
+            lines, ("upf", "gtpu", "server", "address"))
+    else:
+        gtpu = yaml_get(lines, ("upf", "gtpu", "server", "address")) or yaml_get(
+            lines, ("sgwu", "gtpu", "server", "address"))
     if gtpu:
         d["spgw.gtpu_bind_addr"] = gtpu
     admin_addr = yaml_get(lines, ("mme", "ntn", "admin_bind_addr"))
@@ -411,6 +513,12 @@ def dump_defaults(template_text):
             d["spgw.sgi_if_addr"] = primary["gateway"]
         if primary.get("dev"):
             d["spgw.sgi_if_name"] = primary["dev"]
+        try:
+            pnet = ipaddress.IPv4Network(primary["subnet"], strict=False)
+            pgw = ipaddress.IPv4Address(primary.get("gateway") or (int(pnet.network_address) + 1))
+            d["spgw.ue_ip_pool_size"] = str(min(1048574, max(1, int(pnet.broadcast_address) - int(pgw) - 1)))
+        except ValueError:
+            pass
         extras = []
         seen = {primary["dnn"]}
         isolated = set(_isolated_apns(lines))
@@ -437,6 +545,7 @@ def dump_defaults(template_text):
 
 # ------------------------------------------------------------------ rendering
 def render_nf_yaml(text, s, data_dir, log_dir, fdx_resolver):
+    tpl_defaults = dump_defaults(text)
     lines = text.splitlines(True)
     notes = []
 
@@ -461,6 +570,150 @@ def render_nf_yaml(text, s, data_dir, log_dir, fdx_resolver):
     for key, path, kind, create in SCALARS:
         if has(key):
             put(path, _conv(kind, s[key]), create)
+
+    if has("mme.mme_bind_addr"):
+        put(("mme", "s1ap", "server", "address"), s["mme.mme_bind_addr"].strip())
+
+    if has("spgw.gtpu_bind_addr"):
+        gtpu_addr = s["spgw.gtpu_bind_addr"].strip()
+        tpl_upf_gtpu = yaml_get(lines, ("upf", "gtpu", "server", "address"))
+        tpl_sgwu_gtpu = yaml_get(lines, ("sgwu", "gtpu", "server", "address"))
+        is_4g_only = _bool(yaml_get(lines, ("global", "parameter", "no_amf")) or "false")
+        if tpl_upf_gtpu and tpl_sgwu_gtpu:
+            # Avoid single-host UDP 2152 bind conflict when both SGW-U and UPF run together
+            if is_4g_only:
+                if gtpu_addr != tpl_upf_gtpu:
+                    put(("sgwu", "gtpu", "server", "address"), gtpu_addr)
+            else:
+                if gtpu_addr != tpl_sgwu_gtpu:
+                    put(("upf", "gtpu", "server", "address"), gtpu_addr)
+        elif tpl_upf_gtpu:
+            put(("upf", "gtpu", "server", "address"), gtpu_addr)
+        elif tpl_sgwu_gtpu:
+            put(("sgwu", "gtpu", "server", "address"), gtpu_addr)
+
+    if has("mme.dns_addr") or has("mme.dns_ipv6_addr"):
+        dns_idx, _ds, _de, _dd = _walk(lines, ("smf", "dns"))
+        if dns_idx is not None:
+            old_v4, old_v6 = _dns_addrs(lines)
+            new_v4 = ([s["mme.dns_addr"].strip()] + [x for x in old_v4[1:] if x != s["mme.dns_addr"].strip()]
+                      if has("mme.dns_addr") else old_v4)
+            new_v6 = ([s["mme.dns_ipv6_addr"].strip()] + [x for x in old_v6[1:] if x != s["mme.dns_ipv6_addr"].strip()]
+                      if has("mme.dns_ipv6_addr") else old_v6)
+            if new_v4 or new_v6:
+                dns_end = _block_end(lines, dns_idx, len(lines))
+                lines[dns_idx:dns_end] = ["  dns:\n"] + ["    - %s\n" % a for a in (new_v4 + new_v6)]
+
+    pool_keys = ("mme.apn", "spgw.sgi_if_addr", "spgw.sgi_if_name",
+                 "spgw.sgi_ipv6_prefix", "spgw.ue_ip_pool_size", "spgw.apn_profiles")
+    pool_modified = False
+    for pk in pool_keys:
+        if pk not in s:
+            continue
+        sv = str(s[pk]).strip()
+        tv = str(tpl_defaults.get(pk, "")).strip()
+        if pk == "spgw.sgi_ipv6_prefix":
+            sv, tv = _v6_64(sv), _v6_64(tv)
+        if sv != tv:
+            pool_modified = True
+            break
+
+    if pool_modified:
+        try:
+            orig_upf = _session_pools(lines, "upf")
+            orig_dev = {}
+            orig_v6_by_dnn = {}
+            for p in orig_upf:
+                dn = p.get("dnn")
+                if not dn:
+                    continue
+                if p.get("dev") and dn not in orig_dev:
+                    orig_dev[dn] = p["dev"]
+                if ":" in p.get("subnet", "") and dn not in orig_v6_by_dnn:
+                    orig_v6_by_dnn[dn] = p
+            apn_main = (s.get("mme.apn") or tpl_defaults.get("mme.apn") or "internet").strip()
+            gw_main = (s.get("spgw.sgi_if_addr") or tpl_defaults.get("spgw.sgi_if_addr") or "10.45.0.1").strip()
+            dev_main = (s.get("spgw.sgi_if_name") or tpl_defaults.get("spgw.sgi_if_name") or "ogstun").strip()
+            cap_main = int(s.get("spgw.ue_ip_pool_size") or tpl_defaults.get("spgw.ue_ip_pool_size") or 65533)
+            net_main = _reconstruct_subnet(gw_main, cap_main)
+            entries = [{"subnet": str(net_main), "gateway": gw_main, "dnn": apn_main, "dev": dev_main}]
+
+            v6_raw = (s.get("spgw.sgi_ipv6_prefix") if "spgw.sgi_ipv6_prefix" in s
+                      else tpl_defaults.get("spgw.sgi_ipv6_prefix", "")).strip()
+            if v6_raw:
+                v6_net = ipaddress.IPv6Network(v6_raw if "/" in v6_raw else v6_raw + "/64", strict=False)
+                orig_p6 = orig_v6_by_dnn.get(apn_main)
+                if orig_p6:
+                    try:
+                        op6_net = ipaddress.IPv6Network(orig_p6["subnet"], strict=False)
+                        if op6_net.network_address == v6_net.network_address:
+                            v6_net = op6_net
+                    except ValueError:
+                        pass
+                entries.append({
+                    "subnet": str(v6_net),
+                    "gateway": str(v6_net.network_address + 1),
+                    "dnn": apn_main,
+                    "dev": dev_main,
+                })
+
+            raw_profs = (s["spgw.apn_profiles"] if "spgw.apn_profiles" in s
+                         else tpl_defaults.get("spgw.apn_profiles", ""))
+            parsed_profs = _parse_apn_profiles(raw_profs)
+            iso_names = list(_isolated_apns(lines))
+            for prof in parsed_profs:
+                dn = prof["dnn"]
+                if dn == apn_main:
+                    continue
+                dev_dn = orig_dev.get(dn) or ("ogstun_ims" if dn == "ims" else
+                                              "ogstun_iot" if dn.startswith("iot") else dev_main)
+                gw4 = str(ipaddress.IPv4Address(int(prof["net"].network_address) + 1))
+                entries.append({"subnet": str(prof["net"]), "gateway": gw4, "dnn": dn, "dev": dev_dn})
+                v6n = prof["v6_net"]
+                orig_p6 = orig_v6_by_dnn.get(dn)
+                if v6n is None and orig_p6:
+                    try:
+                        v6n = ipaddress.IPv6Network(orig_p6["subnet"], strict=False)
+                    except ValueError:
+                        v6n = None
+                elif v6n is not None and orig_p6:
+                    try:
+                        op6_net = ipaddress.IPv6Network(orig_p6["subnet"], strict=False)
+                        if op6_net.network_address == v6n.network_address:
+                            v6n = op6_net
+                    except ValueError:
+                        pass
+                if v6n is not None:
+                    entries.append({
+                        "subnet": str(v6n),
+                        "gateway": str(v6n.network_address + 1),
+                        "dnn": dn,
+                        "dev": dev_dn,
+                    })
+                if prof["isolate"] and dn not in iso_names:
+                    iso_names.append(dn)
+                elif not prof["isolate"] and dn in iso_names:
+                    iso_names.remove(dn)
+
+            smf_sess = ["  session:\n"]
+            upf_sess = ["  session:\n"]
+            for ent in entries:
+                smf_sess.extend([
+                    "    - subnet: %s\n" % ent["subnet"],
+                    "      gateway: %s\n" % ent["gateway"],
+                    "      dnn: %s\n" % ent["dnn"],
+                ])
+                upf_sess.extend([
+                    "    - subnet: %s\n" % ent["subnet"],
+                    "      gateway: %s\n" % ent["gateway"],
+                    "      dnn: %s\n" % ent["dnn"],
+                    "      dev: %s\n" % ent["dev"],
+                ])
+            _replace_nf_subblock(lines, "smf", "session", smf_sess)
+            _replace_nf_subblock(lines, "upf", "session", upf_sess)
+            _replace_upf_isolated_apns(lines, iso_names)
+        except ValueError as exc:
+            notes.append("invalid session pool configuration: %s" % exc)
 
     if has("mme.mme_group"):
         put(("mme", "gummei", "mme_gid"), int(s["mme.mme_group"], 0))

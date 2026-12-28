@@ -271,6 +271,7 @@ static bool wait_ready(void)
 
 static bool reset_service_fixture(abts_case *tc)
 {
+#ifdef OGS_HAVE_MONGODB
     bson_error_t error;
     bson_t query;
     bool removed;
@@ -283,6 +284,12 @@ static bool reset_service_fixture(abts_case *tc)
     if (!removed)
         ABTS_FAIL(tc, error.message);
     return removed;
+#else
+    bool removed = test_db_sqlite_eir_clear_pei(SERVICE_PEI) == OGS_OK;
+    if (!removed)
+        ABTS_FAIL(tc, "Cannot clear SQLite EIR service fixture");
+    return removed;
+#endif
 }
 
 /* Direct SBI checks belong only to the selected service test. */
@@ -369,11 +376,13 @@ static const service_case_t cases[] = {
 static void service_request(abts_case *tc, void *data)
 {
     const service_case_t *test = data;
+#ifdef OGS_HAVE_MONGODB
     mongoc_collection_t *collection = ogs_mongoc()->collection.eir;
     bson_t record, owned;
     bson_t *insert_opts = NULL;
     bson_oid_t oid;
     bson_error_t error;
+#endif
     bool inserted = false, received;
     http_result_t result;
     const char *expected_content_type;
@@ -384,6 +393,7 @@ static void service_request(abts_case *tc, void *data)
     if (!reset_service_fixture(tc))
         return;
 
+#ifdef OGS_HAVE_MONGODB
     bson_oid_init(&oid, NULL);
     bson_init(&owned);
     BSON_APPEND_OID(&owned, "_id", &oid);
@@ -409,6 +419,16 @@ static void service_request(abts_case *tc, void *data)
             goto cleanup;
         }
     }
+#else
+    if (test->record_status) {
+        inserted = test_db_sqlite_eir_set(
+                SERVICE_PEI, NULL, test->record_status, true) == OGS_OK;
+        if (!inserted) {
+            ABTS_FAIL(tc, "Cannot insert SQLite EIR service fixture");
+            goto cleanup;
+        }
+    }
+#endif
 
     received = http_request(eir_uri,
             test->path, test->method, &result);
@@ -451,12 +471,18 @@ static void service_request(abts_case *tc, void *data)
         cJSON_Delete(document);
     }
 cleanup:
+#ifdef OGS_HAVE_MONGODB
     /* Delete only this case's generated _id, including uncertain inserts. */
     if (test->record_status &&
             !mongoc_collection_delete_one(collection,
                 &owned, NULL, NULL, &error))
         ABTS_FAIL(tc, error.message);
     bson_destroy(&owned);
+#else
+    if (test->record_status &&
+            test_db_sqlite_eir_remove(SERVICE_PEI, NULL) != OGS_OK)
+        ABTS_FAIL(tc, "Cannot remove SQLite EIR service fixture");
+#endif
 }
 
 abts_suite *test_eir_service(abts_suite *suite)

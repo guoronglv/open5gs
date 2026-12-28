@@ -5,6 +5,7 @@ libdbi_public_c_args = []
 libdbi_deps = [libconfig_dep, libcrypt_dep]
 
 sqlite_opt = get_option('sqlite')
+have_sqlite = false
 libsqlite_dep = dependency('sqlite3', required : sqlite_opt)
 if not libsqlite_dep.found() and not sqlite_opt.disabled()
     libsqlite_dep = cc.find_library('sqlite3', required : sqlite_opt)
@@ -12,6 +13,7 @@ endif
 if libsqlite_dep.found()
     libdbi_public_c_args += '-DOGS_HAVE_SQLITE'
     libdbi_deps += libsqlite_dep
+    have_sqlite = true
 endif
 
 mongodb_opt = get_option('mongodb')
@@ -37,7 +39,7 @@ if not mongodb_opt.disabled()
     endif
 endif
 
-if not have_mongodb and not libsqlite_dep.found()
+if not have_mongodb and not have_sqlite
     error('Neither SQLite3 nor MongoDB backend is available for libogsdbi')
 endif
 

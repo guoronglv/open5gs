@@ -22,7 +22,7 @@ typedef struct ogs_dbi_sqlite_sub_spec_s {
     char name[64];
     char auth[16];          /* "mil" or "xor" */
     char imsi[16];          /* 15-digit IMSI */
-    char msisdn[20];        /* Optional E.164 MSISDN (auto-derived if empty) */
+    char msisdn[40];        /* Optional E.164 MSISDN, or two separated by ',' (auto-derived if empty) */
     char key_hex[33];       /* 32 hex chars (empty on edit preserves Ki) */
     char op_type[8];        /* "op" or "opc" */
     char op_hex[33];        /* 32 hex chars (empty on edit preserves OP/OPc) */
@@ -37,6 +37,7 @@ typedef struct ogs_dbi_sqlite_sub_spec_s {
     uint8_t slice_sst;      /* Default 1 (eMBB / IoT-NTN unified slice) */
     char slice_sd[8];       /* Optional 6-hex SD */
     bool enabled;
+    bool cs_allowed;        /* CSFB / SGs services; packet only if false */
 } ogs_dbi_sqlite_sub_spec_t;
 
 bool ogs_dbi_sqlite_uri_is_sqlite(const char *db_uri);

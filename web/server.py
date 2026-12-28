@@ -15,6 +15,7 @@ import signal
 import socket
 import sqlite3
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -64,16 +65,18 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            request.settimeout(15.0)
             if self.ssl_context is not None:
-                request.settimeout(20)
+                request.settimeout(20.0)
                 first = request.recv(1, socket.MSG_PEEK)
                 if not first:
                     return
                 if first[0] != 0x16:
-                    self.redirect_to_https(request)
+                    if client_ip_allowed(client_address[0]):
+                        self.redirect_to_https(request)
                     return
                 request = self.ssl_context.wrap_socket(request, server_side=True)
-                request.settimeout(None)
+                request.settimeout(15.0)
             self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
@@ -254,6 +257,9 @@ CREATE TABLE IF NOT EXISTS subscriber_pcc_rules (
   mbr_dl_kbps INTEGER NOT NULL DEFAULT 0,
   gbr_ul_kbps INTEGER NOT NULL DEFAULT 0,
   gbr_dl_kbps INTEGER NOT NULL DEFAULT 0,
+  arp_priority INTEGER NOT NULL DEFAULT 8,
+  arp_preempt_cap INTEGER NOT NULL DEFAULT 1,
+  arp_preempt_vuln INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (imsi, sst, sd, dnn, rule_id)
 );
 CREATE TABLE IF NOT EXISTS subscriber_ifc (
@@ -372,6 +378,13 @@ def open_epc_db(path, migrate=True):
             conn.execute("ALTER TABLE subscribers ADD COLUMN mme_realm TEXT NOT NULL DEFAULT ''")
         if 'purge_flag' not in cols:
             conn.execute("ALTER TABLE subscribers ADD COLUMN purge_flag INTEGER NOT NULL DEFAULT 0")
+        pcc_cols = _table_columns(conn, 'subscriber_pcc_rules')
+        if 'arp_priority' not in pcc_cols:
+            conn.execute("ALTER TABLE subscriber_pcc_rules ADD COLUMN arp_priority INTEGER NOT NULL DEFAULT 8")
+        if 'arp_preempt_cap' not in pcc_cols:
+            conn.execute("ALTER TABLE subscriber_pcc_rules ADD COLUMN arp_preempt_cap INTEGER NOT NULL DEFAULT 1")
+        if 'arp_preempt_vuln' not in pcc_cols:
+            conn.execute("ALTER TABLE subscriber_pcc_rules ADD COLUMN arp_preempt_vuln INTEGER NOT NULL DEFAULT 1")
         migrate_legacy_eir(conn)
         migrate_legacy_sms_queue(conn)
         conn.commit()
@@ -975,8 +988,15 @@ def validate_password(password):
     return password
 
 
+_DUMMY_SALT, _DUMMY_HASH = hash_password('dummy-timing-guard-password', '00' * 16)
+
+
 def needs_password_change(row):
-    return bool(row) and check_password(DEFAULT_PASSWORD, row['salt'], row['hash'])
+    if not row:
+        return False
+    if 'must_change' not in row:
+        row['must_change'] = check_password(DEFAULT_PASSWORD, row['salt'], row['hash'])
+    return bool(row['must_change'])
 
 
 class UserStore:
@@ -1013,13 +1033,15 @@ class UserStore:
                     name, role = row['name'], row['role']
                     if not USER_NAME.fullmatch(name) or role not in ROLES:
                         continue
+                    must_change = check_password(DEFAULT_PASSWORD, row['salt'], row['hash'])
                     self.users[name] = dict(name=name, role=role, salt=row['salt'], hash=row['hash'],
-                                            enabled=bool(row['enabled']))
+                                            enabled=bool(row['enabled']), must_change=must_change)
             finally:
                 conn.close()
         if 'admin' not in self.users:
             salt, digest = hash_password(DEFAULT_PASSWORD)
-            self.users['admin'] = dict(name='admin', role='admin', salt=salt, hash=digest, enabled=True)
+            self.users['admin'] = dict(name='admin', role='admin', salt=salt, hash=digest,
+                                       enabled=True, must_change=True)
             self.save()
 
     def save(self):
@@ -1051,7 +1073,11 @@ class UserStore:
 
     def authenticate(self, name, password):
         row = self.users.get(name)
-        if not row or not row['enabled'] or not check_password(password or '', row['salt'], row['hash']):
+        if not row:
+            check_password(password or '', _DUMMY_SALT, _DUMMY_HASH)
+            return None
+        ok = check_password(password or '', row['salt'], row['hash'])
+        if not ok or not row['enabled']:
             return None
         return row
 
@@ -1067,7 +1093,8 @@ class UserStore:
         if name in self.users:
             raise ValueError('账号已存在')
         salt, digest = hash_password(password)
-        self.users[name] = dict(name=name, role=role, salt=salt, hash=digest, enabled=True)
+        self.users[name] = dict(name=name, role=role, salt=salt, hash=digest,
+                                enabled=True, must_change=(password == DEFAULT_PASSWORD))
         self.save()
         return self.public()
 
@@ -1077,6 +1104,7 @@ class UserStore:
             raise ValueError('账号不存在')
         validate_password(password)
         row['salt'], row['hash'] = hash_password(password)
+        row['must_change'] = (password == DEFAULT_PASSWORD)
         self.save()
 
     def change_password(self, name, old, new, confirm):
@@ -1336,7 +1364,7 @@ def parse_apn_profiles_cfg(raw_profiles, strict=False, default_sgi_net=None):
     return pools
 
 
-def admin_http_call(admin_url, method, path, payload=None):
+def admin_http_call(admin_url, method, path, payload=None, timeout=None):
     if not admin_url:
         raise OSError('admin_disabled')
     parsed = urlparse(admin_url if '://' in admin_url else 'http://' + admin_url)
@@ -1350,7 +1378,8 @@ def admin_http_call(admin_url, method, path, payload=None):
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers['Content-Type'] = 'application/json; charset=utf-8'
-    conn = http.client.HTTPConnection(host, port, timeout=1.5)
+    eff_timeout = (0.25 if os.name != 'posix' else 1.5) if timeout is None else timeout
+    conn = http.client.HTTPConnection(host, port, timeout=eff_timeout)
     try:
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -1359,6 +1388,44 @@ def admin_http_call(admin_url, method, path, payload=None):
         return resp.status, data
     finally:
         conn.close()
+
+
+def _pack_sqn_wal_record(imsi_int, sqn_int):
+    head = struct.pack('=Q', imsi_int) + (sqn_int & 0xFFFFFFFFFFFF).to_bytes(6, 'big')
+    return head + bytes((b ^ 0xFF) for b in head)
+
+
+def _purge_sqn_wal(db_path, imsi_str, new_sqn_hex=None):
+    if db_path is None:
+        return
+    wal_path = Path(str(db_path) + '.sqn')
+    if not wal_path.is_file() or wal_path.is_symlink():
+        return
+    target_imsi = int(imsi_str, 10)
+    raw = wal_path.read_bytes()
+    full_bytes = (len(raw) // 28) * 28
+    kept = bytearray()
+    for off in range(0, full_bytes, 28):
+        rec = raw[off:off + 28]
+        if any((rec[i] ^ rec[14 + i]) != 0xFF for i in range(14)):
+            if off + 28 == full_bytes:
+                break
+            continue
+        rec_imsi = struct.unpack('=Q', rec[:8])[0]
+        if rec_imsi != target_imsi:
+            kept.extend(rec)
+    if new_sqn_hex is not None:
+        kept.extend(_pack_sqn_wal_record(target_imsi, int(new_sqn_hex, 16)))
+    with open(str(wal_path), 'r+b') as wf:
+        wf.seek(0)
+        wf.write(bytes(kept))
+        wf.truncate()
+        wf.flush()
+        try:
+            os.fsync(wf.fileno())
+        except OSError:
+            pass
+    _chmod_private(wal_path)
 
 
 @contextlib.contextmanager
@@ -1398,14 +1465,36 @@ def parse_extra_slices(text):
     return rows
 
 
+def _parse_session_ip_field(raw_ip):
+    text = raw_ip.strip()
+    if not text or text.lower() == 'dynamic':
+        return ''
+    parts = [p.strip() for p in text.split(',') if p.strip()]
+    if not parts:
+        raise ValueError('会话静态 IP 格式无效')
+    seen = set()
+    norm = []
+    for part in parts:
+        try:
+            ip = ipaddress.ip_address(part)
+        except ValueError:
+            raise ValueError('会话静态 IP 格式无效')
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.version in seen:
+            raise ValueError('会话静态 IP 格式无效')
+        seen.add(ip.version)
+        norm.append(str(ip))
+    return ','.join(norm)
+
+
 def parse_session_rows(text):
     rows = []
     per_slice = {}
+    seen_dnn = set()
     for item in _split_model_records(text):
-        parts = item.split('|')
-        if len(parts) != 7:
-            raise ValueError('DNN 会话格式须为 SST|SD|DNN|QCI|ARP|上行kbps|下行kbps')
-        sst, sd, dnn, qci, arp, ul_s, dl_s = [p.strip() for p in parts]
+        parts = [p.strip() for p in item.split('|')]
+        if not 7 <= len(parts) <= 11:
+            raise ValueError('DNN 会话格式须为 SST|SD|DNN|QCI|ARP|上行kbps|下行kbps[|抢占能力|被抢占|会话类型|静态IP]')
+        sst, sd, dnn, qci, arp, ul_s, dl_s = parts[:7]
         sd = sd.lower()
         if not re.fullmatch(r'[0-9]{1,3}', sst) or not 1 <= int(sst) <= 255:
             raise ValueError('会话切片 SST 范围为 1–255')
@@ -1419,22 +1508,45 @@ def parse_session_rows(text):
             raise ValueError('ARP 优先级范围为 1–15')
         if not re.fullmatch(r'[0-9]{1,8}', ul_s) or not re.fullmatch(r'[0-9]{1,8}', dl_s):
             raise ValueError('会话 AMBR 须为非负整数 kbps')
+        cap = None
+        if len(parts) > 7 and parts[7] != '':
+            if parts[7] not in ('1', '2'):
+                raise ValueError('会话 ARP 抢占能力须为 1 或 2')
+            cap = int(parts[7])
+        vuln = None
+        if len(parts) > 8 and parts[8] != '':
+            if parts[8] not in ('1', '2'):
+                raise ValueError('会话 ARP 被抢占属性须为 1 或 2')
+            vuln = int(parts[8])
+        stype = None
+        if len(parts) > 9 and parts[9] != '':
+            if parts[9] not in ('1', '2', '3'):
+                raise ValueError('会话类型须为 1(IPv4)、2(IPv6) 或 3(IPv4v6)')
+            stype = int(parts[9])
+        ip_alloc = _parse_session_ip_field(parts[10]) if len(parts) == 11 else None
+        dnn_key = (int(sst), sd, dnn.lower())
+        if dnn_key in seen_dnn:
+            raise ValueError('同一切片内 DNN 不能重复')
+        seen_dnn.add(dnn_key)
         key = (int(sst), sd)
         per_slice[key] = per_slice.get(key, 0) + 1
         if per_slice[key] > 4:
             raise ValueError('每个切片最多 4 个 DNN 会话')
-        rows.append((int(sst), sd, dnn, int(qci), int(arp), int(ul_s), int(dl_s)))
+        rows.append((int(sst), sd, dnn, int(qci), int(arp), int(ul_s), int(dl_s),
+                     cap, vuln, stype, ip_alloc))
     return rows
 
 
 def parse_pcc_rows(text):
     rows = []
     per_dnn = {}
+    seen_rules = set()
     for item in _split_model_records(text):
-        parts = item.split('|', 6)
-        if len(parts) != 7:
-            raise ValueError('PCC 规则格式须为 SST|SD|DNN|规则ID|QCI|优先级|流描述')
-        sst, sd, dnn, rule_id, qci, precedence, flow = [p.strip() for p in parts]
+        parts = [p.strip() for p in item.split('|')]
+        if not 7 <= len(parts) <= 15:
+            raise ValueError(
+                'PCC 规则格式须为 SST|SD|DNN|规则ID|QCI|优先级|流描述[|方向|MBR上|MBR下|GBR上|GBR下|ARP|抢占|被抢占]')
+        sst, sd, dnn, rule_id, qci, precedence, flow = parts[:7]
         sd = sd.lower()
         if not re.fullmatch(r'[0-9]{1,3}', sst) or not 1 <= int(sst) <= 255:
             raise ValueError('PCC 切片 SST 范围为 1–255')
@@ -1450,11 +1562,43 @@ def parse_pcc_rows(text):
             raise ValueError('PCC 优先级须为整数')
         if not flow or len(flow) > 160:
             raise ValueError('PCC 流描述不能为空且不超过 160 字符')
+        fdir = None
+        if len(parts) > 7 and parts[7] != '':
+            if parts[7] not in ('1', '2', '3'):
+                raise ValueError('PCC 流方向须为 1、2 或 3')
+            fdir = int(parts[7])
+        rates = [None, None, None, None]
+        for idx in range(4):
+            pos = 8 + idx
+            if len(parts) > pos and parts[pos] != '':
+                if not re.fullmatch(r'[0-9]{1,8}', parts[pos]):
+                    raise ValueError('PCC MBR/GBR 速率须为非负整数 kbps')
+                rates[idx] = int(parts[pos])
+        arp = None
+        if len(parts) > 12 and parts[12] != '':
+            if not re.fullmatch(r'[0-9]{1,2}', parts[12]) or not 1 <= int(parts[12]) <= 15:
+                raise ValueError('PCC ARP 优先级范围为 1–15')
+            arp = int(parts[12])
+        cap = None
+        if len(parts) > 13 and parts[13] != '':
+            if parts[13] not in ('1', '2'):
+                raise ValueError('PCC ARP 抢占能力须为 1 或 2')
+            cap = int(parts[13])
+        vuln = None
+        if len(parts) > 14 and parts[14] != '':
+            if parts[14] not in ('1', '2'):
+                raise ValueError('PCC ARP 被抢占属性须为 1 或 2')
+            vuln = int(parts[14])
+        rkey = (int(sst), sd, dnn.lower(), rule_id)
+        if rkey in seen_rules:
+            raise ValueError('同一 DNN 内 PCC 规则 ID 不能重复')
+        seen_rules.add(rkey)
         key = (int(sst), sd, dnn.lower())
         per_dnn[key] = per_dnn.get(key, 0) + 1
         if per_dnn[key] > 8:
             raise ValueError('每个 DNN 最多 8 条 PCC 规则')
-        rows.append((int(sst), sd, dnn, rule_id, int(qci), int(precedence), flow))
+        rows.append((int(sst), sd, dnn, rule_id, int(qci), int(precedence), flow,
+                     fdir, rates[0], rates[1], rates[2], rates[3], arp, cap, vuln))
     return rows
 
 
@@ -1468,12 +1612,13 @@ def parse_ifc_rows(text):
         priority, server, handling, method = [p.strip() for p in parts]
         if not re.fullmatch(r'[0-9]{1,5}', priority):
             raise ValueError('IFC 优先级须为整数')
-        if not server or len(server) > 128:
+        if (not server or len(server) > 128 or any(c in server for c in '<>&"\'')
+                or any(ord(c) <= 32 or ord(c) >= 127 for c in server)):
             raise ValueError('IFC 应用服务器地址无效')
         if handling not in ('0', '1'):
             raise ValueError('IFC 默认处理须为 0 或 1')
-        if method and not re.fullmatch(r'[A-Za-z]{1,16}', method):
-            raise ValueError('IFC SIP 方法无效')
+        if not method or not re.fullmatch(r'[A-Za-z]{1,16}', method):
+            raise ValueError('IFC SIP 方法不能为空且须为字母')
         if int(priority) in seen:
             raise ValueError('IFC 优先级不能重复')
         seen.add(int(priority))
@@ -1481,6 +1626,80 @@ def parse_ifc_rows(text):
     if len(rows) > 20:
         raise ValueError('每个用户最多 20 条 IFC')
     return rows
+
+
+def _default_session_cap(dnn, qci):
+    return 2 if (str(dnn or '').lower() == 'ims' and int(qci) == 5) else 1
+
+
+def _resolve_session_row(row, prev_ext=None):
+    sst, sd, dnn, qci, arp, ul, dl, cap, vuln, stype, ip_alloc = row
+    def_cap = _default_session_cap(dnn, qci)
+    if cap is not None:
+        res_cap = cap
+    elif prev_ext is not None:
+        prev_qci, prev_cap = prev_ext[0], prev_ext[1]
+        res_cap = 2 if (dnn.lower() == 'ims' and qci == 5 and prev_qci != 5 and prev_cap == 1) else prev_cap
+    else:
+        res_cap = def_cap
+    res_vuln = vuln if vuln is not None else (prev_ext[2] if prev_ext is not None else 1)
+    res_stype = stype if stype is not None else (prev_ext[3] if prev_ext is not None else 3)
+    res_ip = ip_alloc if ip_alloc is not None else (prev_ext[4] if prev_ext is not None else '')
+    return (sst, sd, dnn, qci, arp, ul, dl, res_cap, res_vuln, res_stype, res_ip)
+
+
+def _format_session_row(resolved):
+    sst, sd, dnn, qci, arp, ul, dl, cap, vuln, stype, ip_alloc = resolved
+    if (cap, vuln, stype, ip_alloc) == (_default_session_cap(dnn, qci), 1, 3, ''):
+        return '{}|{}|{}|{}|{}|{}|{}'.format(sst, sd, dnn, qci, arp, ul, dl)
+    return '{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}'.format(
+        sst, sd, dnn, qci, arp, ul, dl, cap, vuln, stype, ip_alloc)
+
+
+_PCC_EXT_DEFAULTS = (3, 0, 0, 0, 0, 8, 1, 1)
+
+
+def _resolve_pcc_row(row, prev_ext=None):
+    ext = []
+    for i in range(8):
+        val = row[7 + i]
+        if val is not None:
+            ext.append(val)
+        elif prev_ext is not None:
+            ext.append(prev_ext[i])
+        else:
+            ext.append(_PCC_EXT_DEFAULTS[i])
+    return row[:7] + tuple(ext)
+
+
+def _format_pcc_row(resolved):
+    if resolved[7:] == _PCC_EXT_DEFAULTS:
+        return '{}|{}|{}|{}|{}|{}|{}'.format(*resolved[:7])
+    return '{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}'.format(*resolved)
+
+
+def _collect_all_extra_slices(default_sst, default_sd, extra_rows, sess_rows, pcc_rows):
+    def_key = (int(default_sst or 1), str(default_sd or '').strip().lower())
+    seen = {def_key}
+    merged = []
+    for sst, sd in extra_rows:
+        key = (int(sst), str(sd or '').strip().lower())
+        if key not in seen:
+            seen.add(key)
+            merged.append(key)
+    for row in sess_rows:
+        key = (int(row[0]), str(row[1] or '').strip().lower())
+        if key not in seen:
+            seen.add(key)
+            merged.append(key)
+    for row in pcc_rows:
+        key = (int(row[0]), str(row[1] or '').strip().lower())
+        if key not in seen:
+            seen.add(key)
+            merged.append(key)
+    if 1 + len(merged) > 8:
+        raise ValueError('每个用户最多 8 个切片')
+    return def_key, merged
 
 
 def empty_sub_model():
@@ -1503,31 +1722,50 @@ def load_all_sub_models(conn):
             if int(row['is_default'] or 0):
                 continue
             grouped.setdefault(row['imsi'], []).append(
-                '{}|{}'.format(int(row['sst']), str(row['sd'] or '')))
+                '{}|{}'.format(int(row['sst']), str(row['sd'] or '').lower()))
         for imsi, items in grouped.items():
             bucket(imsi)['extra_slices'] = ';'.join(items)
     if 'subscriber_sessions' in tables:
         grouped = {}
         for row in conn.execute(
-                'SELECT imsi,sst,sd,dnn,qci,arp_priority,ambr_ul_kbps,ambr_dl_kbps '
+                'SELECT imsi,sst,sd,dnn,qci,arp_priority,arp_preempt_cap,'
+                'arp_preempt_vuln,ambr_ul_kbps,ambr_dl_kbps,session_type,ip_alloc '
                 'FROM subscriber_sessions ORDER BY sst, sd, dnn'):
-            grouped.setdefault(row['imsi'], []).append(
-                '{}|{}|{}|{}|{}|{}|{}'.format(
-                    int(row['sst']), str(row['sd'] or ''), row['dnn'],
-                    int(row['qci']), int(row['arp_priority']),
-                    int(row['ambr_ul_kbps']), int(row['ambr_dl_kbps'])))
+            resolved = (
+                int(row['sst']), str(row['sd'] or '').lower(), row['dnn'],
+                int(row['qci']), int(row['arp_priority']),
+                int(row['ambr_ul_kbps']), int(row['ambr_dl_kbps']),
+                int(row['arp_preempt_cap'] or _default_session_cap(row['dnn'], row['qci'])),
+                int(row['arp_preempt_vuln'] or 1),
+                int(row['session_type'] or 3),
+                str(row['ip_alloc'] or ''),
+            )
+            grouped.setdefault(row['imsi'], []).append(_format_session_row(resolved))
         for imsi, items in grouped.items():
             bucket(imsi)['sessions'] = ';'.join(items)
     if 'subscriber_pcc_rules' in tables:
         grouped = {}
-        for row in conn.execute(
-                'SELECT imsi,sst,sd,dnn,rule_id,qci,precedence,flow '
-                'FROM subscriber_pcc_rules ORDER BY sst, sd, dnn, precedence'):
-            grouped.setdefault(row['imsi'], []).append(
-                '{}|{}|{}|{}|{}|{}|{}'.format(
-                    int(row['sst']), str(row['sd'] or ''), row['dnn'],
-                    row['rule_id'], int(row['qci']), int(row['precedence']),
-                    row['flow'] or ''))
+        pcc_cols = _table_columns(conn, 'subscriber_pcc_rules')
+        has_arp = {'arp_priority', 'arp_preempt_cap', 'arp_preempt_vuln'}.issubset(pcc_cols)
+        pcc_sql = (
+            'SELECT imsi,sst,sd,dnn,rule_id,qci,precedence,flow,flow_direction,'
+            'mbr_ul_kbps,mbr_dl_kbps,gbr_ul_kbps,gbr_dl_kbps'
+            + (',arp_priority,arp_preempt_cap,arp_preempt_vuln' if has_arp else '')
+            + ' FROM subscriber_pcc_rules ORDER BY sst, sd, dnn, precedence, rule_id'
+        )
+        for row in conn.execute(pcc_sql):
+            resolved = (
+                int(row['sst']), str(row['sd'] or '').lower(), row['dnn'],
+                row['rule_id'], int(row['qci']), int(row['precedence']),
+                row['flow'] or '',
+                int(row['flow_direction'] or 3),
+                int(row['mbr_ul_kbps'] or 0), int(row['mbr_dl_kbps'] or 0),
+                int(row['gbr_ul_kbps'] or 0), int(row['gbr_dl_kbps'] or 0),
+                int(row['arp_priority'] or 8) if has_arp else 8,
+                int(row['arp_preempt_cap'] or 1) if has_arp else 1,
+                int(row['arp_preempt_vuln'] or 1) if has_arp else 1,
+            )
+            grouped.setdefault(row['imsi'], []).append(_format_pcc_row(resolved))
         for imsi, items in grouped.items():
             bucket(imsi)['pcc_rules'] = ';'.join(items)
     if 'subscriber_ifc' in tables:
@@ -1568,42 +1806,83 @@ def save_sub_model(conn, imsi, data, default_sst, default_sd, previous):
     pcc_rows = parse_pcc_rows(pcc_text)
     ifc_rows = parse_ifc_rows(ifc_text)
 
+    existing_sess = {}
+    for row in conn.execute(
+            'SELECT sst,sd,dnn,qci,arp_preempt_cap,arp_preempt_vuln,session_type,ip_alloc '
+            'FROM subscriber_sessions WHERE imsi=?', (imsi,)):
+        skey = (int(row['sst']), str(row['sd'] or '').lower(), str(row['dnn'] or '').lower())
+        existing_sess[skey] = (
+            int(row['qci']),
+            int(row['arp_preempt_cap'] or _default_session_cap(row['dnn'], row['qci'])),
+            int(row['arp_preempt_vuln'] or 1),
+            int(row['session_type'] or 3),
+            str(row['ip_alloc'] or ''),
+        )
+
+    existing_pcc = {}
+    for row in conn.execute(
+            'SELECT sst,sd,dnn,rule_id,flow_direction,mbr_ul_kbps,mbr_dl_kbps,'
+            'gbr_ul_kbps,gbr_dl_kbps,arp_priority,arp_preempt_cap,arp_preempt_vuln '
+            'FROM subscriber_pcc_rules WHERE imsi=?', (imsi,)):
+        pkey = (int(row['sst']), str(row['sd'] or '').lower(),
+                str(row['dnn'] or '').lower(), row['rule_id'])
+        existing_pcc[pkey] = (
+            int(row['flow_direction'] or 3),
+            int(row['mbr_ul_kbps'] or 0), int(row['mbr_dl_kbps'] or 0),
+            int(row['gbr_ul_kbps'] or 0), int(row['gbr_dl_kbps'] or 0),
+            int(row['arp_priority'] or 8),
+            int(row['arp_preempt_cap'] or 1),
+            int(row['arp_preempt_vuln'] or 1),
+        )
+
+    (def_sst, def_sd), all_extra_slices = _collect_all_extra_slices(
+        default_sst, default_sd, extra_rows, sess_rows, pcc_rows)
+
+    resolved_sess = [
+        _resolve_session_row(r, existing_sess.get((r[0], r[1], r[2].lower())))
+        for r in sess_rows
+    ]
+    resolved_pcc = [
+        _resolve_pcc_row(r, existing_pcc.get((r[0], r[1], r[2].lower(), r[3])))
+        for r in pcc_rows
+    ]
+
     delete_sub_model(conn, imsi)
-    if extra_rows:
+    if all_extra_slices or resolved_sess or resolved_pcc:
         conn.execute(
             'INSERT INTO subscriber_slices(imsi,sst,sd,is_default) VALUES(?,?,?,1)',
-            (imsi, int(default_sst or 1), str(default_sd or '')))
-        for sst, sd in extra_rows:
-            if sst == int(default_sst or 1) and sd == str(default_sd or ''):
-                continue
+            (imsi, def_sst, def_sd))
+        for sst, sd in all_extra_slices:
             conn.execute(
                 'INSERT INTO subscriber_slices(imsi,sst,sd,is_default) VALUES(?,?,?,0)',
                 (imsi, sst, sd))
-    for sst, sd, dnn, qci, arp, ul_kbps, dl_kbps in sess_rows:
+    for sst, sd, dnn, qci, arp, ul_kbps, dl_kbps, cap, vuln, stype, ip_alloc in resolved_sess:
         conn.execute(
             'INSERT INTO subscriber_sessions('
-            'imsi,sst,sd,dnn,qci,arp_priority,ambr_ul_kbps,ambr_dl_kbps) '
-            'VALUES(?,?,?,?,?,?,?,?)',
-            (imsi, sst, sd, dnn, qci, arp, ul_kbps, dl_kbps))
-    for sst, sd, dnn, rule_id, qci, precedence, flow in pcc_rows:
+            'imsi,sst,sd,dnn,qci,arp_priority,arp_preempt_cap,arp_preempt_vuln,'
+            'ambr_ul_kbps,ambr_dl_kbps,session_type,ip_alloc) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            (imsi, sst, sd, dnn, qci, arp, cap, vuln, ul_kbps, dl_kbps, stype, ip_alloc))
+    for (sst, sd, dnn, rule_id, qci, precedence, flow,
+         fdir, mbr_ul, mbr_dl, gbr_ul, gbr_dl, arp, cap, vuln) in resolved_pcc:
         conn.execute(
             'INSERT INTO subscriber_pcc_rules('
-            'imsi,sst,sd,dnn,rule_id,qci,precedence,flow) '
-            'VALUES(?,?,?,?,?,?,?,?)',
-            (imsi, sst, sd, dnn, rule_id, qci, precedence, flow))
+            'imsi,sst,sd,dnn,rule_id,qci,precedence,flow,flow_direction,'
+            'mbr_ul_kbps,mbr_dl_kbps,gbr_ul_kbps,gbr_dl_kbps,'
+            'arp_priority,arp_preempt_cap,arp_preempt_vuln) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (imsi, sst, sd, dnn, rule_id, qci, precedence, flow,
+             fdir, mbr_ul, mbr_dl, gbr_ul, gbr_dl, arp, cap, vuln))
     for priority, server, handling, method in ifc_rows:
         conn.execute(
             'INSERT INTO subscriber_ifc(imsi,priority,server_name,default_handling,method) '
             'VALUES(?,?,?,?,?)',
             (imsi, priority, server, handling, method))
     return {
-        'extra_slices': ';'.join('{}|{}'.format(sst, sd) for sst, sd in extra_rows),
-        'sessions': ';'.join(
-            '{}|{}|{}|{}|{}|{}|{}'.format(*row) for row in sess_rows),
-        'pcc_rules': ';'.join(
-            '{}|{}|{}|{}|{}|{}|{}'.format(*row) for row in pcc_rows),
-        'ifc': ';'.join(
-            '{}|{}|{}|{}'.format(*row) for row in ifc_rows),
+        'extra_slices': ';'.join('{}|{}'.format(sst, sd) for sst, sd in all_extra_slices),
+        'sessions': ';'.join(_format_session_row(row) for row in resolved_sess),
+        'pcc_rules': ';'.join(_format_pcc_row(row) for row in resolved_pcc),
+        'ifc': ';'.join('{}|{}|{}|{}'.format(*row) for row in ifc_rows),
     }
 
 
@@ -1687,9 +1966,18 @@ class Database:
     def reload_admin_url(self):
         env_mme = os.environ.get('EPC_ADMIN_URL', '').strip()
         env_amf = os.environ.get('AMF_ADMIN_URL', '').strip()
-        self.mme_admin_url = env_mme or 'http://127.0.0.1:9091'
+        if env_mme:
+            self.mme_admin_url = env_mme
+        else:
+            core = getattr(self, 'core', None) or {}
+            bind = (core.get('metrics_bind_addr') or '127.0.0.1').strip()
+            try:
+                port = int(core.get('metrics_port', '9091'))
+            except (TypeError, ValueError):
+                port = 9091
+            self.mme_admin_url = 'http://{}:{}'.format(bind, port) if port > 0 else ''
         self.amf_admin_url = env_amf or 'http://127.0.0.1:9092'
-        self.admin_url = self.mme_admin_url
+        self.admin_url = self.mme_admin_url or self.amf_admin_url
         return self.admin_url
 
     def _probe_one_admin(self, url):
@@ -1715,6 +2003,19 @@ class Database:
             urls.append(('amf', self.amf_admin_url))
         return urls
 
+    def _snapshots_fresh(self, max_age=6.0):
+        now = time.time()
+        for env_key in ('EPC_WEB_SNAPSHOT', 'AMF_WEB_SNAPSHOT'):
+            raw = os.environ.get(env_key, '').strip()
+            if not raw:
+                continue
+            try:
+                if abs(now - Path(raw).stat().st_mtime) <= max_age:
+                    return True
+            except OSError:
+                pass
+        return False
+
     def probe_admin(self):
         if self.demo:
             self.admin_online = True
@@ -1733,18 +2034,25 @@ class Database:
         else:
             self._active_admin_url = ''
         self.admin_online = self.mme_online or self.amf_online
+        if self.admin_online:
+            self.locked = True
         return self.admin_online
 
     def refresh(self):
         if self.demo:
             self.admin_online = True
             return
-        try:
-            with exclusive(self.path):
-                self.locked = False
-        except (OSError, ValueError):
-            self.locked = True
-        self.probe_admin()
+        flock_locked = False
+        if self.path is not None:
+            try:
+                with exclusive(self.path):
+                    flock_locked = False
+            except ImportError:
+                flock_locked = False
+            except (OSError, ValueError):
+                flock_locked = True
+        admin_up = self.probe_admin()
+        self.locked = flock_locked or admin_up or self._snapshots_fresh()
         self.read()
 
     def _normalize_ext(self, ext):
@@ -1853,9 +2161,9 @@ class Database:
                 rows[row[2]] = row[:10] + self._normalize_ext(row[10:])
                 if has_ntn_cols:
                     ntn_extras[row[2]] = (
-                        str(item['msisdn'] or ''),
+                        str(item['msisdn'] or '').lstrip('+'),
                         int(item['slice_sst'] if item['slice_sst'] is not None else 1),
-                        str(item['slice_sd'] or ''),
+                        str(item['slice_sd'] or '').lower(),
                     )
             self.ntn_extras = ntn_extras
             self.sub_model = load_all_sub_models(conn)
@@ -1916,6 +2224,7 @@ class Database:
             sub_model = dict(getattr(self, 'sub_model', {}))
             validated_row = None
             pending_model = None
+            sqn_changed = False
             if action == 'delete':
                 del rows[imsi]
                 ntn_extras.pop(imsi, None)
@@ -1930,12 +2239,20 @@ class Database:
             elif action in ('add', 'edit'):
                 prev_full = (previous if len(previous) == 14 else (previous[:10] + list(DEFAULT_EXT))) if previous else None
                 base = [data.get(k, '').strip() for k in BASE_FIELDS]
-                base[7] = prev_full[7] if prev_full else (base[7] or '000000000000')
+                sqn_in = base[7]
                 if prev_full:
+                    if sqn_in and sqn_in.lower() != prev_full[7].lower():
+                        sqn_changed = True
+                        base[7] = sqn_in
+                    else:
+                        base[7] = prev_full[7]
                     if prev_full[4] != base[4] and not base[5]:
                         raise ValueError('变更 OP 类型须重新输入 OP 或 OPc')
                     for i in (3, 5):
                         base[i] = base[i] or prev_full[i]
+                else:
+                    sqn_changed = True
+                    base[7] = sqn_in or '000000000000'
                 if not re.fullmatch(r'[\w .-]{1,48}', base[0]):
                     raise ValueError('名称仅允许文字、数字、空格和 _ . -')
                 if base[1] not in ('mil', 'xor') or base[4] not in ('op', 'opc'):
@@ -1968,7 +2285,7 @@ class Database:
                 rows[imsi] = validated_row
                 prev_ntn = ntn_extras.get(imsi, ('', 1, ''))
                 msisdn_in = data.get('msisdn', prev_ntn[0]).strip()
-                if msisdn_in and not re.fullmatch(r'\+?[0-9]{5,18}', msisdn_in):
+                if msisdn_in and not re.fullmatch(r'\+?[0-9]{5,15}', msisdn_in):
                     raise ValueError('MSISDN 号码格式无效')
                 sst_raw = str(data.get('slice_sst', str(prev_ntn[1]))).strip() or '1'
                 if not re.fullmatch(r'[0-9]{1,3}', sst_raw) or not 1 <= int(sst_raw) <= 255:
@@ -1983,10 +2300,11 @@ class Database:
                     'pcc_rules': data.get('pcc_rules', sub_model.get(imsi, empty_sub_model())['pcc_rules']),
                     'ifc': data.get('ifc', sub_model.get(imsi, empty_sub_model())['ifc']),
                 }
-                parse_extra_slices(pending_model['extra_slices'])
-                parse_session_rows(pending_model['sessions'])
-                parse_pcc_rows(pending_model['pcc_rules'])
+                ex_rows = parse_extra_slices(pending_model['extra_slices'])
+                se_rows = parse_session_rows(pending_model['sessions'])
+                pc_rows = parse_pcc_rows(pending_model['pcc_rules'])
                 parse_ifc_rows(pending_model['ifc'])
+                _collect_all_extra_slices(int(sst_raw), sd_in.lower(), ex_rows, se_rows, pc_rows)
             else:
                 raise ValueError('操作无效')
             if not self.demo:
@@ -1994,36 +2312,61 @@ class Database:
                 try:
                     master = load_or_create_key(self.path)
                     conn.execute('BEGIN IMMEDIATE')
-                    runtime = {}
-                    cols = {r[1] for r in conn.execute('PRAGMA table_info(subscribers)')}
-                    if {'imeisv', 'mme_host', 'mme_realm', 'purge_flag'}.issubset(cols):
-                        for item in conn.execute(
-                                'SELECT imsi,imeisv,mme_host,mme_realm,purge_flag FROM subscribers'):
-                            runtime[item['imsi']] = (
-                                item['imeisv'] or '', item['mme_host'] or '',
-                                item['mme_realm'] or '', int(item['purge_flag'] or 0))
-                    conn.execute('DELETE FROM subscribers')
-                    for row in rows.values():
-                        full = row if len(row) == 14 else (row[:10] + list(DEFAULT_EXT))
-                        nx = ntn_extras.get(full[2], ('', 1, ''))
-                        rt = runtime.get(full[2], ('', '', '', 0))
+                    if action == 'delete':
+                        delete_sub_model(conn, imsi)
+                        conn.execute('DELETE FROM subscribers WHERE imsi=?', (imsi,))
+                    elif action == 'toggle':
+                        cur_row = conn.execute(
+                            'SELECT sqn FROM subscribers WHERE imsi=?', (imsi,)).fetchone()
+                        if not cur_row:
+                            raise ValueError('签约用户不存在')
+                        if cur_row['sqn']:
+                            validated_row[7] = cur_row['sqn']
+                        conn.execute(
+                            'UPDATE subscribers SET enabled=? WHERE imsi=?',
+                            (0 if validated_row[13] == '0' else 1, imsi))
+                    elif action == 'add':
+                        if conn.execute('SELECT 1 FROM subscribers WHERE imsi=?', (imsi,)).fetchone():
+                            raise ValueError('IMSI 已存在')
+                        nx = ntn_extras.get(imsi, ('', 1, ''))
                         conn.execute(
                             'INSERT INTO subscribers('
                             'imsi,name,auth,key_hex,op_type,op_hex,amf,sqn,qci,ip_alloc,'
                             'allowed_apns,allowed_tacs,ambr,enabled,msisdn,slice_sst,slice_sd,'
                             'imeisv,mme_host,mme_realm,purge_flag) '
                             'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                            (full[2], full[0], full[1], wrap_hex_secret(master, full[3]), full[4],
-                             wrap_hex_secret(master, full[5]), full[6], full[7], int(full[8]),
-                             full[9], full[10], full[11], full[12], 0 if full[13] == '0' else 1,
-                             nx[0], int(nx[1]), nx[2], rt[0], rt[1], rt[2], rt[3]))
-                    if action == 'delete':
-                        delete_sub_model(conn, imsi)
-                    elif pending_model is not None:
-                        nx = ntn_extras.get(imsi, ('', 1, ''))
+                            (imsi, validated_row[0], validated_row[1],
+                             wrap_hex_secret(master, validated_row[3]), validated_row[4],
+                             wrap_hex_secret(master, validated_row[5]), validated_row[6],
+                             validated_row[7], int(validated_row[8]), validated_row[9],
+                             validated_row[10], validated_row[11], validated_row[12],
+                             0 if validated_row[13] == '0' else 1,
+                             nx[0], int(nx[1]), nx[2], '', '', '', 0))
                         sub_model[imsi] = save_sub_model(
-                            conn, imsi, pending_model, nx[1], nx[2],
-                            sub_model.get(imsi))
+                            conn, imsi, pending_model, nx[1], nx[2], None)
+                    elif action == 'edit':
+                        cur_row = conn.execute(
+                            'SELECT sqn, imeisv, mme_host, mme_realm, purge_flag '
+                            'FROM subscribers WHERE imsi=?', (imsi,)).fetchone()
+                        if not cur_row:
+                            raise ValueError('签约用户不存在')
+                        final_sqn = validated_row[7] if sqn_changed else (cur_row['sqn'] or validated_row[7])
+                        validated_row[7] = final_sqn
+                        nx = ntn_extras.get(imsi, ('', 1, ''))
+                        conn.execute(
+                            'UPDATE subscribers SET '
+                            'name=?,auth=?,key_hex=?,op_type=?,op_hex=?,amf=?,sqn=?,qci=?,'
+                            'ip_alloc=?,allowed_apns=?,allowed_tacs=?,ambr=?,enabled=?,'
+                            'msisdn=?,slice_sst=?,slice_sd=? WHERE imsi=?',
+                            (validated_row[0], validated_row[1],
+                             wrap_hex_secret(master, validated_row[3]), validated_row[4],
+                             wrap_hex_secret(master, validated_row[5]), validated_row[6],
+                             final_sqn, int(validated_row[8]), validated_row[9],
+                             validated_row[10], validated_row[11], validated_row[12],
+                             0 if validated_row[13] == '0' else 1,
+                             nx[0], int(nx[1]), nx[2], imsi))
+                        sub_model[imsi] = save_sub_model(
+                            conn, imsi, pending_model, nx[1], nx[2], sub_model.get(imsi))
                     purge_orphan_sub_models(conn)
                     conn.commit()
                 except Exception:
@@ -2031,51 +2374,83 @@ class Database:
                     raise
                 finally:
                     conn.close()
+                if action == 'delete':
+                    _purge_sqn_wal(self.path, imsi, new_sqn_hex=None)
+                elif sqn_changed and validated_row is not None:
+                    _purge_sqn_wal(self.path, imsi, new_sqn_hex=validated_row[7])
                 _chmod_private(self.path)
                 self.signature = self._db_signature()
-                if self.locked:
-                    should_detach = (action == 'delete') or (validated_row is not None and validated_row[13] == '0')
-                    self._sync_core_subscribers(action, imsi, should_detach=should_detach)
+                removed_or_disabled = [imsi] if (
+                    action == 'delete' or (validated_row is not None and validated_row[13] == '0')
+                ) else []
+                self._sync_core_subscribers(removed_or_disabled)
             if self.demo and pending_model is not None:
+                prev_m = sub_model.get(imsi, empty_sub_model())
+                prev_sess = {}
+                for pr in parse_session_rows(prev_m.get('sessions', '')):
+                    rs = _resolve_session_row(pr)
+                    prev_sess[(rs[0], rs[1], rs[2].lower())] = (rs[3], rs[7], rs[8], rs[9], rs[10])
+                prev_pcc = {}
+                for pr in parse_pcc_rows(prev_m.get('pcc_rules', '')):
+                    rp = _resolve_pcc_row(pr)
+                    prev_pcc[(rp[0], rp[1], rp[2].lower(), rp[3])] = rp[7:]
+                nx = ntn_extras.get(imsi, ('', 1, ''))
+                ex_rows = parse_extra_slices(pending_model['extra_slices'])
+                se_rows = parse_session_rows(pending_model['sessions'])
+                pc_rows = parse_pcc_rows(pending_model['pcc_rules'])
+                if_rows = parse_ifc_rows(pending_model['ifc'])
+                _, merged_ex = _collect_all_extra_slices(nx[1], nx[2], ex_rows, se_rows, pc_rows)
+                res_se = [_resolve_session_row(r, prev_sess.get((r[0], r[1], r[2].lower()))) for r in se_rows]
+                res_pc = [_resolve_pcc_row(r, prev_pcc.get((r[0], r[1], r[2].lower(), r[3]))) for r in pc_rows]
                 sub_model[imsi] = {
-                    'extra_slices': ';'.join(
-                        '{}|{}'.format(sst, sd)
-                        for sst, sd in parse_extra_slices(pending_model['extra_slices'])),
-                    'sessions': ';'.join(
-                        '{}|{}|{}|{}|{}|{}|{}'.format(*row)
-                        for row in parse_session_rows(pending_model['sessions'])),
-                    'pcc_rules': ';'.join(
-                        '{}|{}|{}|{}|{}|{}|{}'.format(*row)
-                        for row in parse_pcc_rows(pending_model['pcc_rules'])),
-                    'ifc': ';'.join(
-                        '{}|{}|{}|{}'.format(*row)
-                        for row in parse_ifc_rows(pending_model['ifc'])),
+                    'extra_slices': ';'.join('{}|{}'.format(sst, sd) for sst, sd in merged_ex),
+                    'sessions': ';'.join(_format_session_row(r) for r in res_se),
+                    'pcc_rules': ';'.join(_format_pcc_row(r) for r in res_pc),
+                    'ifc': ';'.join('{}|{}|{}|{}'.format(*r) for r in if_rows),
                 }
             self.rows = rows
             self.ntn_extras = ntn_extras
             self.sub_model = sub_model
 
-    def _sync_core_subscribers(self, action, imsi, should_detach=False):
-        if not self.probe_admin():
+    def _sync_core_subscribers(self, removed_or_disabled=()):
+        if self.demo:
             return
-        synced = False
-        last_error = None
-        for _nf, url in self.live_admin_urls():
+        if isinstance(removed_or_disabled, str):
+            removed_or_disabled = [removed_or_disabled]
+        self.reload_admin_url()
+        targets = []
+        for nf, url in (('mme', self.mme_admin_url), ('amf', self.amf_admin_url)):
+            if url and url not in [u for _, u in targets]:
+                targets.append((nf, url))
+        reachable = []
+        errors = []
+        for nf, url in targets:
             try:
                 code, resp = admin_http_call(url, 'POST', '/api/admin/subscribers/reload', {})
-                if code == 200 and resp.get('ok'):
-                    synced = True
-                else:
-                    last_error = (resp or {}).get('error', code)
-            except OSError as exc:
-                last_error = str(exc)
-        if not synced:
-            raise ValueError('核心网未能从数据库同步签约: {}'.format(last_error or 'admin_offline'))
-        if should_detach or action == 'delete':
-            for _nf, url in self.live_admin_urls():
+            except (OSError, ValueError):
+                continue
+            if code == 200 and isinstance(resp, dict) and resp.get('ok'):
+                reachable.append((nf, url))
+            else:
+                errors.append((resp or {}).get('error', code) if isinstance(resp, dict) else code)
+        self.mme_online = any(nf == 'mme' for nf, _ in reachable)
+        self.amf_online = any(nf == 'amf' for nf, _ in reachable)
+        self.admin_online = bool(reachable)
+        if self.mme_online:
+            self.admin_url = self.mme_admin_url
+            self._active_admin_url = self.mme_admin_url
+        elif self.amf_online:
+            self.admin_url = self.amf_admin_url
+            self._active_admin_url = self.amf_admin_url
+        if self.admin_online:
+            self.locked = True
+        if errors and not reachable:
+            raise ValueError('核心网未能从数据库同步签约: {}'.format(errors[0]))
+        for imsi in removed_or_disabled:
+            for _nf, url in reachable:
                 try:
                     admin_http_call(url, 'POST', '/api/admin/ue', dict(action='detach', imsi=imsi))
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
 
@@ -2465,20 +2840,48 @@ class Monitor:
         free = min(item[2] for item in parsed)
         failures = max(item[3] for item in parsed)
         seen_users = {}
+        apns_by_key = {}
+        sum_metrics = ('spgw_sessions', 'admin_force_detaches')
+        max_metrics = ('spgw_dl_expired',)
         for item in parsed:
-            metrics.update(item[6])
+            for k, v in item[6].items():
+                if k in metrics and k in sum_metrics:
+                    metrics[k] += v
+                elif k in metrics and k in max_metrics:
+                    metrics[k] = max(metrics[k], v)
+                else:
+                    metrics[k] = v
             for base in item[5]:
                 if base[0] not in enb_meta:
                     bases.append(base)
                     enb_meta[base[0]] = item[8].get(base[0], {})
-            if not apns:
-                apns.extend(item[9])
+            for pool in item[9]:
+                akey = str(pool.get('apn') or '').lower()
+                if akey not in apns_by_key:
+                    copied = dict(pool)
+                    apns.append(copied)
+                    apns_by_key[akey] = copied
+                else:
+                    existing = apns_by_key[akey]
+                    existing['active_sessions'] = int(existing.get('active_sessions', 0)) + int(pool.get('active_sessions', 0))
+                    cap = int(existing.get('capacity', 0))
+                    if cap > 0:
+                        existing['free'] = max(0, min(int(existing.get('free', cap)),
+                                                      int(pool.get('free', cap)),
+                                                      cap - existing['active_sessions']))
+                    if not existing.get('ipv6_prefix') and pool.get('ipv6_prefix'):
+                        existing['ipv6_prefix'] = pool['ipv6_prefix']
+                    existing['isolate_ues'] = bool(existing.get('isolate_ues') or pool.get('isolate_ues'))
             for user in item[4]:
                 prev = seen_users.get(user[0])
                 if prev is None or (user[2] == 'Connected' and prev[2] != 'Connected'):
                     seen_users[user[0]] = user
                     if user[0] in item[7]:
                         ue_meta[user[0]] = item[7][user[0]]
+        if len(parsed) > 1 and apns:
+            default_pool = next((p for p in apns if p.get('apn_id') == 1), apns[0])
+            if 'free' in default_pool:
+                free = min(free, int(default_pool['free']))
         users = list(seen_users.values())
         return stamp, overload, free, failures, users, bases, metrics, ue_meta, enb_meta, apns
 
@@ -2665,10 +3068,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not client_ip_allowed(self.client_address[0]) or not host_allowed(self.headers.get('Host', '')):
+            return self.reply(403, '仅允许本机或局域网地址访问')
         if self.path in ('/favicon.ico', '/assets/tienchu_logo.ico'):
-            return self.reply(200, (ROOT / 'assets/tienchu_logo.ico').read_bytes(), 'image/x-icon')
+            ico = ROOT / 'assets/tienchu_logo.ico'
+            if not ico.is_file():
+                return self.reply(404, '记录不存在')
+            return self.reply(200, ico.read_bytes(), 'image/x-icon')
         if self.path == '/satellite.png':
-            return self.reply(200, (ROOT / 'satellite.png').read_bytes(), 'image/png')
+            sat = ROOT / 'satellite.png'
+            if not sat.is_file():
+                return self.reply(404, '记录不存在')
+            return self.reply(200, sat.read_bytes(), 'image/png')
         static = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
                   '/style.css': ('style.css', 'text/css')}
         if self.path in static:
@@ -2677,6 +3088,8 @@ class Handler(BaseHTTPRequestHandler):
         self.api(None)
 
     def do_POST(self):
+        if not client_ip_allowed(self.client_address[0]):
+            return self.reply(403, '仅允许本机或局域网地址访问')
         try:
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 16384 or self.headers.get('X-EPC') != '1':
@@ -2722,14 +3135,17 @@ class Handler(BaseHTTPRequestHandler):
             return 200, dict(demo=db.demo, signed=True, user=row['name'], role=row['role'],
                              must_change=needs_password_change(row)), None
         if data is not None and path == '/api/login':
-            if len(attempts) == 6 and now - attempts[0] < 60:
+            ip_attempts = _get_ip_attempts(attempts, self.client_address[0], now)
+            if len(ip_attempts) == 6 and now - ip_attempts[0] < 60:
                 return 429, '尝试过多，请稍后再试', None
             row = users.authenticate(data.get('user', ''), data.get('password', ''))
             if not row:
-                attempts.append(now)
+                ip_attempts.append(now)
                 monitor.record('登录', data.get('user', '') or '管理控制台', '失败')
                 return 401, '账号或密码错误', None
-            attempts.clear()
+            ip_attempts.clear()
+            if isinstance(attempts, dict):
+                attempts.pop(_normalize_client_ip_key(self.client_address[0]), None)
             sessions.pop(sid, None)
             sid = secrets.token_urlsafe(32)
             sessions[sid] = dict(user=row['name'], role=row['role'], until=now + 28800)
@@ -2882,6 +3298,61 @@ def poll():
             monitor.update(int(time.time()))
 
 
+MAX_ATTEMPT_IPS = 1024
+
+
+def _normalize_client_ip_key(addr_str):
+    raw = (addr_str or '').strip()
+    if raw.startswith('[') and raw.endswith(']'):
+        raw = raw[1:-1]
+    if '%' in raw:
+        raw = raw.split('%', 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+        if getattr(addr, 'ipv4_mapped', None):
+            addr = addr.ipv4_mapped
+        return str(addr)
+    except ValueError:
+        return raw
+
+
+def _get_ip_attempts(store, addr_str, now):
+    if not isinstance(store, dict):
+        return store
+    key = _normalize_client_ip_key(addr_str)
+    if key in store:
+        return store[key]
+    if len(store) >= MAX_ATTEMPT_IPS:
+        for k in list(store):
+            dq = store[k]
+            if not dq or now - dq[-1] >= 60:
+                del store[k]
+        while len(store) >= MAX_ATTEMPT_IPS:
+            del store[next(iter(store))]
+    dq = deque(maxlen=6)
+    store[key] = dq
+    return dq
+
+
+def client_ip_allowed(addr_str):
+    raw = (addr_str or '').strip()
+    if not raw:
+        return False
+    if raw.startswith('[') and raw.endswith(']'):
+        raw = raw[1:-1]
+    if '%' in raw:
+        raw = raw.split('%', 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if getattr(addr, 'ipv4_mapped', None):
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified:
+        return False
+    return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
 def host_allowed(host_header):
     raw = (host_header or '').strip()
     if not raw:
@@ -2898,6 +3369,8 @@ def host_allowed(host_header):
     host = host.strip().lower()
     if not host:
         return False
+    if '%' in host:
+        host = host.split('%', 1)[0]
     if host in ('localhost', socket.gethostname().lower()):
         return True
     try:
@@ -2906,7 +3379,9 @@ def host_allowed(host_header):
         return False
     if getattr(addr, 'ipv4_mapped', None):
         addr = addr.ipv4_mapped
-    return addr.is_private or addr.is_loopback or addr.is_link_local
+    if addr.is_unspecified:
+        return False
+    return bool(addr.is_private or addr.is_loopback or addr.is_link_local)
 
 
 def ensure_tls_files(cert, key, demo=False):
@@ -2979,10 +3454,9 @@ if __name__ == '__main__':
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault('AMF_WEB_SNAPSHOT', str(snapshot.parent / 'status-amf.tsv'))
         os.environ.setdefault('AMF_ADMIN_URL', 'http://127.0.0.1:9092')
-        os.environ.setdefault('EPC_ADMIN_URL', 'http://127.0.0.1:9091')
     users = UserStore(None if args.demo else db.path, demo=args.demo)
     coreproc = CoreProcess(demo=args.demo, db_path=args.db)
-    lock, sessions, attempts = threading.Lock(), {}, deque(maxlen=6)
+    lock, sessions, attempts = threading.Lock(), {}, {}
     monitor = Monitor(db, snapshot)
     monitor.update(int(time.time()))
     server = ConsoleHTTPServer(args.bind, args.port, Handler)

@@ -421,6 +421,10 @@ struct amf_ue_s {
     ((__aMF) && ((__aMF)->suci))
 #define AMF_UE_HAVE_SUPI(__aMF) \
     ((__aMF) && ((__aMF)->supi))
+#define AMF_UE_HAVE_PAGING_PARAMETERS(__aMF) \
+    ((__aMF) && ((__aMF)->current.m_tmsi != NULL) && \
+     ((__aMF)->current.guti.m_tmsi != 0) && \
+     ((__aMF)->nr_tai.tac.v != 0))
     char            *suci; /* TS33.501 : SUCI */
     char            *supi; /* TS33.501 : SUPI */
     ogs_nas_5gs_mobile_identity_suci_t nas_mobile_identity_suci;
@@ -454,6 +458,8 @@ struct amf_ue_s {
     ogs_5gs_tai_t   nr_tai;
     ogs_nr_cgi_t    nr_cgi;
     uint8_t         nr_cgi_gnb_id_length;
+    bool            ntn_tai_present;
+    OpenAPI_rat_type_e last_reported_rat_type;
     ogs_time_t      ue_location_timestamp;
     ogs_plmn_id_t   last_visited_plmn_id;
     ogs_nas_ue_usage_setting_t ue_usage_setting;

@@ -129,8 +129,8 @@ if host_system == 'darwin' and meson.version().version_compare('>=0.46.0')
         language : ['c', 'cpp'])
 endif
 
-subdir('configs')
 subdir('lib')
+subdir('configs')
 subdir('src')
 subdir('misc')
 # Don't build the tests unless we can run them (either natively or in an exe wrapper)
@@ -140,7 +140,7 @@ if build_tests
 endif
 
 # Check if the 'fuzzing' option is defined
-if get_option('fuzzing')
+if get_option('fuzzing') and build_tests
     subdir('tests/fuzzing')
 endif
 

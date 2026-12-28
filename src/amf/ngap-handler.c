@@ -905,6 +905,7 @@ void ngap_handle_uplink_nas_transport(
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = ran_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ntn_tai_present = ran_ue->nr_ntn_tai_present;
     amf_ue->ue_location_timestamp = ogs_time_now();
 
     ogs_expect(OGS_OK == ngap_send_to_nas(
@@ -3147,6 +3148,35 @@ void ngap_handle_path_switch_request(
     }
     ogs_debug("    SERVED_TAI_INDEX[%d]", served_tai_index);
 
+    {
+        ogs_5gs_tai_t saved_tai = amf_ue->nr_tai;
+        bool saved_ue_ntn = amf_ue->ntn_tai_present;
+        bool saved_ran_ntn = ran_ue->nr_ntn_tai_present;
+        bool new_ntn = nr_location_has_ntn(UserLocationInformationNR);
+        bool restricted;
+
+        amf_ue->nr_tai = nr_tai;
+        amf_ue->ntn_tai_present = new_ntn;
+        ran_ue->nr_ntn_tai_present = new_ntn;
+        restricted = amf_ue_is_rat_restricted(amf_ue);
+        amf_ue->nr_tai = saved_tai;
+        amf_ue->ntn_tai_present = saved_ue_ntn;
+        ran_ue->nr_ntn_tai_present = saved_ran_ntn;
+
+        if (restricted) {
+            ogs_error("[%s] PathSwitchRequest rejected due to RAT restrictions",
+                    amf_ue->supi ? amf_ue->supi : "Unknown");
+            r = ngap_send_path_switch_failure(
+                    gnb, *RAN_UE_NGAP_ID, amf_ue_ngap_id,
+                    PDUSessionResourceToBeSwitchedDLList,
+                    NGAP_Cause_PR_radioNetwork,
+                    NGAP_CauseRadioNetwork_ho_target_not_allowed);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+    }
+
     nRencryptionAlgorithms = &UESecurityCapabilities->nRencryptionAlgorithms;
     nRintegrityProtectionAlgorithms =
         &UESecurityCapabilities->nRintegrityProtectionAlgorithms;
@@ -3266,6 +3296,7 @@ void ngap_handle_path_switch_request(
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = ran_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ntn_tai_present = ran_ue->nr_ntn_tai_present;
     amf_ue->ue_location_timestamp = ogs_time_now();
 
     ogs_info("    [NEW] TAC[%d] CellID[0x%llx]",
@@ -3373,6 +3404,8 @@ void ngap_handle_path_switch_request(
     /* Advance the Next Hop only if an SMF reply can continue this procedure. */
     if (!smf_update_sent)
         return;
+
+    amf_ue->last_reported_rat_type = amf_ue_rat_type(amf_ue);
 
     /*
      * Update Security Context (NextHop)
@@ -4986,7 +5019,44 @@ void ngap_handle_handover_notification(
     memcpy(&amf_ue->nr_tai, &target_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &target_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = target_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ntn_tai_present = target_ue->nr_ntn_tai_present;
     amf_ue->ue_location_timestamp = ogs_time_now();
+
+    if (amf_ue_is_rat_restricted(amf_ue)) {
+        int deact_xacts;
+
+        ogs_error("[%s] HandoverNotify rejected due to RAT restrictions",
+                amf_ue->supi ? amf_ue->supi : "Unknown");
+        amf_ue->ho_completed--;
+        amf_ue->ho_rejected++;
+
+        r = ngap_send_ran_ue_context_release_command(source_ue,
+                NGAP_Cause_PR_radioNetwork,
+                NGAP_CauseRadioNetwork_ho_target_not_allowed,
+                NGAP_UE_CTX_REL_NG_HANDOVER_FAILURE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+
+        deact_xacts = amf_sess_xact_count(amf_ue);
+        target_ue->deactivation.group = NGAP_Cause_PR_radioNetwork;
+        target_ue->deactivation.cause =
+            NGAP_CauseRadioNetwork_ho_target_not_allowed;
+        amf_sbi_send_deactivate_all_sessions(
+                target_ue, amf_ue, AMF_UPDATE_SM_CONTEXT_DEACTIVATED,
+                NGAP_Cause_PR_radioNetwork,
+                NGAP_CauseRadioNetwork_ho_target_not_allowed);
+        if (amf_sess_xact_count(amf_ue) == deact_xacts) {
+            r = ngap_send_ran_ue_context_release_command(target_ue,
+                    NGAP_Cause_PR_radioNetwork,
+                    NGAP_CauseRadioNetwork_ho_target_not_allowed,
+                    NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK, 0);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+        }
+        return;
+    }
+
+    amf_ue->last_reported_rat_type = amf_ue_rat_type(amf_ue);
 
     r = ngap_send_ran_ue_context_release_command(source_ue,
             NGAP_Cause_PR_radioNetwork,
@@ -5018,7 +5088,7 @@ void ngap_handle_handover_notification(
         r = amf_sess_sbi_discover_and_send(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
-                source_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_NOTIFY, &param);
+                target_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_NOTIFY, &param);
         if (r != OGS_OK)
             ogs_error("[%s:%d] Failed to send Handover Notify "
                     "to SMF [%d]", amf_ue->supi, sess->psi, r);

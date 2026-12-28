@@ -151,6 +151,7 @@ ogs_sbi_request_t *amf_nsmf_pdusession_build_create_sm_context(
 
     SmContextCreateData.an_type = amf_ue->nas.access_type;
     SmContextCreateData.rat_type = amf_ue_rat_type(amf_ue);
+    amf_ue->last_reported_rat_type = SmContextCreateData.rat_type;
 
     ueLocation.nr_location = ogs_sbi_build_nr_location(
             &amf_ue->nr_tai, &amf_ue->nr_cgi);
@@ -328,8 +329,7 @@ ogs_sbi_request_t *amf_nsmf_pdusession_build_update_sm_context(
     memset(&SmContextUpdateData, 0, sizeof(SmContextUpdateData));
 
     message.SmContextUpdateData = &SmContextUpdateData;
-    if (ran_ue_find_by_id(amf_ue->ran_ue_id))
-        SmContextUpdateData.rat_type = amf_ue_rat_type(amf_ue);
+    SmContextUpdateData.rat_type = amf_ue_rat_type(amf_ue);
 
     message.num_of_part = 0;
 

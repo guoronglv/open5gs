@@ -71,12 +71,20 @@ void ogs_dbi_subscriber_file_final(void)
 int ogs_dbi_parse_policy_conf(ogs_yaml_iter_t *parent)
 {
     (void)parent;
+    ensure_dbi_log_domain();
+    ogs_warn("Ignoring inline PCF `policy` configuration (built with "
+            "-Dmongodb=disabled; use SQLite subscriber_sessions/"
+            "subscriber_pcc_rules)");
     return OGS_OK;
 }
 
 int ogs_dbi_parse_pcrf_policy_conf(ogs_yaml_iter_t *parent)
 {
     (void)parent;
+    ensure_dbi_log_domain();
+    ogs_warn("Ignoring inline PCRF `policy` configuration (built with "
+            "-Dmongodb=disabled; use SQLite subscriber_sessions/"
+            "subscriber_pcc_rules)");
     return OGS_OK;
 }
 
@@ -91,6 +99,7 @@ int ogs_dbi_parse_qos_profiles_conf(ogs_yaml_iter_t *parent)
     while (ogs_yaml_iter_next(&list)) {
         const char *ref = NULL, *media = NULL;
         uint8_t qidx = 0;
+        bool qidx_invalid = false;
         ogs_dbi_qos_profile_t *prof;
         ogs_dbi_policy_context_t *ctx = ogs_dbi_policy_self();
 
@@ -108,10 +117,23 @@ int ogs_dbi_parse_qos_profiles_conf(ogs_yaml_iter_t *parent)
             else if (strcmp(k, "media_type") == 0)
                 media = v;
             else if (strcmp(k, "5qi") == 0 || strcmp(k, "qci") == 0 ||
-                     strcmp(k, "qos_index") == 0)
-                qidx = (uint8_t)atoi(v);
+                     strcmp(k, "qos_index") == 0) {
+                char *endp = NULL;
+                long val = strtol(v, &endp, 10);
+                int aval = atoi(v);
+                if (endp && endp != v && *endp == '\0' &&
+                        aval >= 1 && aval <= 255 &&
+                        val >= 1 && val <= 255) {
+                    qidx = (uint8_t)aval;
+                } else {
+                    ensure_dbi_log_domain();
+                    ogs_warn("Ignoring invalid qos_profiles %s [%s]", k, v);
+                    qidx = 0;
+                    qidx_invalid = true;
+                }
+            }
         }
-        if (qidx == 0)
+        if (qidx == 0 || qidx_invalid)
             continue;
 
         prof = &ctx->qos_profile[ctx->num_of_qos_profile++];
@@ -253,6 +275,8 @@ ogs_dbi_eir_status_t ogs_dbi_eir_status_from_string(const char *status)
 int ogs_dbi_eir_check_equipment(
         const char *supi, const char *pei, ogs_dbi_eir_record_t *record)
 {
+    if (record)
+        memset(record, 0, sizeof(*record));
     if (ogs_dbi_sqlite_is_enabled())
         return ogs_dbi_sqlite_eir_check_equipment(supi, pei, record);
     return OGS_NOTFOUND;

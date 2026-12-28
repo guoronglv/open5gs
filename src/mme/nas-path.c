@@ -203,7 +203,9 @@ int nas_eps_send_attach_accept(mme_ue_t *mme_ue)
      */
     OGS_ASN_CLEAR_DATA(&mme_ue->ueRadioCapability);
 
-    if (mme_ue->ciot.cp_ciot_preferred) {
+    if (sess->ciot_non_ip || mme_ue->ciot.cp_ciot_preferred ||
+        (mme_default_bearer_in_sess(sess) &&
+         mme_default_bearer_in_sess(sess)->sgw_s11u_teid)) {
         rv = nas_eps_send_to_downlink_nas_transport(enb_ue, emmbuf);
         if (rv == OGS_OK && MME_NEXT_GUTI_IS_AVAILABLE(mme_ue))
             mme_ue_publish_next_guti(mme_ue);
@@ -673,7 +675,8 @@ int nas_eps_send_activate_default_bearer_context_request(
         return OGS_ERROR;
     }
 
-    if (bearer->sgw_s11u_teid)
+    if (sess->ciot_non_ip || mme_ue->ciot.cp_ciot_preferred ||
+        bearer->sgw_s11u_teid)
         return nas_eps_send_to_downlink_nas_transport(enb_ue, esmbuf);
 
     s1apbuf = s1ap_build_e_rab_setup_request(bearer, esmbuf);
@@ -780,7 +783,7 @@ int nas_eps_send_modify_bearer_context_request(
         return OGS_ERROR;
     }
 
-    if (qos_presence) {
+    if (qos_presence && MME_HAVE_ENB_S1U_PATH(bearer)) {
         mme_e_rab_modify_t *modify = &enb_ue->e_rab_modify[bearer->ebi];
 
         s1apbuf = s1ap_build_e_rab_modify_request(bearer, esmbuf);
@@ -840,6 +843,12 @@ int nas_eps_send_deactivate_bearer_context_request(
     if (!esmbuf) {
         ogs_error("esm_build_deactivate_bearer_context_request() failed");
         return OGS_ERROR;
+    }
+
+    if (!MME_HAVE_ENB_S1U_PATH(bearer) || bearer->sgw_s11u_teid) {
+        rv = nas_eps_send_to_downlink_nas_transport(enb_ue, esmbuf);
+        ogs_expect(rv == OGS_OK);
+        return rv;
     }
 
     s1apbuf = s1ap_build_e_rab_release_command(bearer, esmbuf,

@@ -512,6 +512,7 @@ void sgwc_s11_handle_modify_bearer_request(
     sgwc_sess_t *sess = NULL;
     sgwc_bearer_t *bearer = NULL;
     sgwc_bearer_t *bearers[OGS_BEARER_PER_UE];
+    sgwc_tunnel_t *ul_tunnel = NULL;
     sgwc_tunnel_t *dl_tunnel = NULL;
     ogs_pfcp_pdr_t *pdr = NULL;
     ogs_pfcp_far_t *far = NULL;
@@ -557,6 +558,9 @@ void sgwc_s11_handle_modify_bearer_request(
     /* Validate the entire list before changing any bearer or PFCP state. */
     for (i = 0; i < OGS_BEARER_PER_UE; i++) {
         uint8_t ebi;
+        ogs_gtp2_tlv_bearer_context_t *bc;
+        bool cp;
+        ogs_gtp2_tlv_f_teid_t *access;
 
         if (req->bearer_contexts_to_be_modified[i].presence == 0)
             break;
@@ -567,9 +571,9 @@ void sgwc_s11_handle_modify_bearer_request(
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
             goto cleanup;
         }
-        ogs_gtp2_tlv_bearer_context_t *bc = &req->bearer_contexts_to_be_modified[i];
-        bool cp = ogs_s11u_requested(&req->indication_flags);
-        ogs_gtp2_tlv_f_teid_t *access = cp ?
+        bc = &req->bearer_contexts_to_be_modified[i];
+        cp = ogs_s11u_requested(&req->indication_flags);
+        access = cp ?
             ogs_s11u_mme_ie(bc, true) : &bc->s1_u_enodeb_f_teid;
         if (cp != !!ogs_s11u_mme_ie(bc, true)->presence ||
             (cp && bc->s1_u_enodeb_f_teid.presence) ||
@@ -605,6 +609,9 @@ void sgwc_s11_handle_modify_bearer_request(
 
     for (i = 0; i < num_bearers; i++) {
         ogs_pfcp_xact_t *current_xact = NULL;
+        bool cp;
+        ogs_gtp2_tlv_bearer_context_t *bc;
+        ogs_gtp2_tlv_f_teid_t *access;
 
         bearer = bearers[i];
         sess = sgwc_sess_find_by_id(bearer->sess_id);
@@ -644,14 +651,20 @@ void sgwc_s11_handle_modify_bearer_request(
 
         dl_tunnel = sgwc_dl_tunnel_in_bearer(bearer);
         ogs_assert(dl_tunnel);
+        ul_tunnel = sgwc_ul_tunnel_in_bearer(bearer);
 
-        bool cp = ogs_s11u_requested(&req->indication_flags);
-        ogs_gtp2_tlv_bearer_context_t *bc = &req->bearer_contexts_to_be_modified[i];
-        ogs_gtp2_tlv_f_teid_t *access = cp ?
+        cp = ogs_s11u_requested(&req->indication_flags);
+        bc = &req->bearer_contexts_to_be_modified[i];
+        access = cp ?
             ogs_s11u_mme_ie(bc, true) : &bc->s1_u_enodeb_f_teid;
         bearer->s11u = cp;
         dl_tunnel->far->dst_if_type = cp ?
             OGS_PFCP_3GPP_INTERFACE_TYPE_S11_U : OGS_PFCP_3GPP_INTERFACE_TYPE_S1_U;
+        if (ul_tunnel && ul_tunnel->pdr) {
+            ul_tunnel->pdr->src_if_type = cp ?
+                OGS_PFCP_3GPP_INTERFACE_TYPE_S11_U :
+                OGS_PFCP_3GPP_INTERFACE_TYPE_S1_U;
+        }
         enb_s1u_teid = access->data;
         dl_tunnel->remote_teid = be32toh(enb_s1u_teid->teid);
 

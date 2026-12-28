@@ -153,7 +153,7 @@ async function refresh(full=false){
    const next=await api('state')
    if(request!==generation)return
    state=next
-   $('#stamp').textContent='自动刷新 · '+clock(state.time)
+   updateTopBar(state)
    return
   }
   const [next,rows,logs,core,accounts,sms]=await Promise.all([api('state'),
@@ -181,9 +181,7 @@ const severity=e=>badge(e.level,e.level==='严重'?'red':'amber')
 const canEditHss=s=>isAdmin()
 const canControlUe=s=>isAdmin()&&(s.demo||s.admin_online)
 
-function render(){
- const s=state
- const m=s.metrics||{}
+function updateTopBar(s){
  const cores=[]
  if(s.demo||s.amf_online)cores.push('AMF')
  if(s.demo||s.mme_online)cores.push('MME')
@@ -191,9 +189,16 @@ function render(){
  $('#mode').innerHTML=(s.demo?badge('演示环境','blue'):s.online?badge('采集正常'):badge('采集中断','red'))+coreBadge
  $('#bell').classList.toggle('hot',s.events.some(pending))
  const alarms=s.events.filter(pending).length
- $('#alarmCount').hidden=!alarms
- $('#alarmCount').textContent=alarms
+ if($('#alarmCount')){
+  $('#alarmCount').hidden=!alarms
+  $('#alarmCount').textContent=alarms
+ }
  $('#stamp').textContent='自动刷新 · '+clock(s.time)
+}
+
+function render(){
+ const s=state
+ updateTopBar(s)
  let notice=''
  let noticeOk=false
  if(page===1){
@@ -705,7 +710,7 @@ const configTabSections={
   {title:'公共 PLMN',hint:'4G / 5G / IMS 共用',fields:['mcc','mnc']},
   {title:'AMF 与 5G 接入',hint:'地面 NGAP · GUAMI · S-NSSAI',fields:['amf_name','amf_region','amf_set','amf_tac_list','amf_slice_sst','gtpu_bind_addr']},
   {title:'5G NAS 安全',hint:'NIA / NEA',fields:['nia_algo','nea_algo','amf_allow_null_cipher']},
-  {title:'5G NAS 短信',hint:'地面 5GC 不配置卫星轨道参数',fields:['amf_nas_sms_enable','amf_nas_sms_port']},
+  {title:'5G 模式与 NAS 短信',hint:'地面 5G SA 可在此关闭 5G NR-NTN 扩展',fields:['amf_ntn_enabled','amf_ntn_orbit','amf_nas_sms_enable','amf_nas_sms_port']},
   {title:'用户面 DNN 与地址池',hint:'internet · ims',fields:['apn','dns_addr','dns_ipv6_addr','sgi_if_addr','sgi_if_name','sgi_ipv6_prefix','ue_ip_pool_size','apn_profiles','inter_apn_isolation','default_ue_isolation','strict_apn_match']},
   {title:'IMS / VoNR',hint:'Kamailio + RTPEngine',fields:['ims_domain','ims_pcscf_ip','ims_sip_port','ims_local_call','ims_sms_bridge','ims_rx_enable','ims_rtpengine_port','ims_sip_fr_timer_ms','ims_sip_fr_inv_timer_ms','ims_reg_expires']}
  ],
@@ -919,13 +924,13 @@ function editor(action,id){
  <div class="formGrid">
  ${field('name','用户名称',row.name,'required maxlength="48"')}
  ${field('imsi','IMSI',row.imsi,'required pattern="[0-9]{15}" maxlength="15" placeholder="15 位数字" '+(edit?'readonly':''))}
- ${field('msisdn','IMS 号码 (MSISDN)',row.msisdn||'','pattern="\\+?[0-9]{5,18}" maxlength="19" placeholder="如 8613900000101（VoLTE/VoNR 与短信）"')}
+ ${field('msisdn','IMS 号码 (MSISDN)',row.msisdn||'','pattern="\\+?[0-9]{5,15}" maxlength="16" placeholder="如 8613900000101（VoLTE/VoNR 与短信）"')}
  ${select('auth','鉴权算法',[['mil','MILENAGE'],['xor','XOR']],row.auth)}
  ${select('op_type','OP 类型',[['opc','OPc'],['op','OP']],row.op_type)}
  ${field('key','Ki','',secret)}${field('op','OP / OPc','',secret)}
  ${field('amf','AMF',row.amf||'8000','required maxlength="4"')}
  ${field('qci','默认承载 QCI / 5QI',row.qci||'7','type="number" min="1" max="255" required')}
- ${edit?'':field('sqn','初始 SQN','000000000000','required maxlength="12"')}
+ ${edit?field('sqn','重置 SQN（可选）','','pattern="[0-9a-fA-F]{12}" maxlength="12" placeholder="留空保留当前 SQN"'):field('sqn','初始 SQN','000000000000','required pattern="[0-9a-fA-F]{12}" maxlength="12"')}
  ${field('slice_sst','默认 5G 切片 SST',row.slice_sst||'1','type="number" min="1" max="255" required')}
  ${field('slice_sd','默认 5G 切片 SD（可选）',row.slice_sd||'','pattern="[0-9a-fA-F]{6}" maxlength="6" placeholder="留空或 6 位十六进制"')}
  ${select('enabled','签约状态',[['1','启用（允许附着）'],['0','停用（拒绝接入并下线）']],row.enabled==='0'?'0':'1')}

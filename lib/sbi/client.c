@@ -48,6 +48,7 @@ typedef struct connection_s {
     char *memory;
     size_t size;
     bool memory_overflow;
+    bool retried_fresh;
 
     char *location;
     char *producer_id;
@@ -795,6 +796,24 @@ static void check_multi_info(ogs_sbi_client_t *client)
                     break;
                 }
 
+            } else if (!conn->retried_fresh && res_status == 0 &&
+                       conn->size == 0 &&
+                       (res == CURLE_HTTP2 || res == CURLE_GOT_NOTHING ||
+                        res == CURLE_SEND_ERROR || res == CURLE_RECV_ERROR)) {
+                /*
+                 * Older libcurl (e.g. 7.58 on Ubuntu 18.04) may dispatch a new
+                 * HTTP/2 stream onto a pooled h2c socket whose peer NF just
+                 * restarted before noticing EOF. Retry once on a fresh TCP
+                 * connection when zero HTTP response bytes were received.
+                 */
+                CURLMcode mrc;
+                conn->retried_fresh = true;
+                conn->error[0] = '\0';
+                curl_multi_remove_handle(client->multi, easy);
+                curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+                mrc = curl_multi_add_handle(client->multi, easy);
+                mcode_or_die("check_multi_info: curl_multi_add_handle", mrc);
+                break;
             } else
                 ogs_warn("%s (%d): %s", curl_easy_strerror(res), res, conn->error);
 

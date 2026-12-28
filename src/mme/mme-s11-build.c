@@ -36,7 +36,7 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
     ogs_gtp2_uli_t uli;
     char uli_buf[OGS_GTP2_MAX_ULI_LEN];
     ogs_gtp2_f_teid_t mme_s11_teid, pgw_s5c_teid;
-    int len;
+    int len, i = 0;
     ogs_gtp2_f_teid_t enb_s1u_teid[OGS_BEARER_PER_UE];
     int enb_s1u_len[OGS_BEARER_PER_UE];
     ogs_gtp2_f_teid_t pgw_s5u_teid[OGS_BEARER_PER_UE];
@@ -304,7 +304,6 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
         req->protocol_configuration_options.len = sess->ue_pco.length;
     }
 
-    int i = 0;
     ogs_list_for_each(&sess->bearer_list, bearer) {
         ogs_assert(i < OGS_BEARER_PER_UE);
 
@@ -313,7 +312,8 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
         req->bearer_contexts_to_be_created[i].eps_bearer_id.presence = 1;
         req->bearer_contexts_to_be_created[i].eps_bearer_id.u8 = bearer->ebi;
 
-        if (mme_ue->ciot.cp_ciot_preferred && mme_self()->ntn.s11u_addr[0] &&
+        if ((sess->ciot_non_ip || mme_ue->ciot.cp_ciot_preferred) &&
+                mme_self()->ntn.s11u_addr[0] &&
                 create_action != OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST) {
             indication.s11_u_tunnel_flag = 1;
             if (!mme_s11u_offer(bearer, ogs_s11u_mme_ie(
@@ -468,6 +468,14 @@ ogs_pkbuf_t *mme_s11_build_modify_bearer_request(
 
     /* Indication */
     memset(&indication, 0, sizeof(ogs_gtp2_indication_t));
+    req->rat_type.presence = 1;
+    req->rat_type.u8 = mme_ntn_select_gtp2_rat_type(mme_ue);
+    if (req->rat_type.u8 >= OGS_GTP2_RAT_TYPE_WB_EUTRAN_LEO) {
+        indication.satellite_rat_type_reporting_to_pgw_indication = 1;
+        req->indication_flags.presence = 1;
+        req->indication_flags.data = &indication;
+        req->indication_flags.len = sizeof(ogs_gtp2_indication_t);
+    }
     ogs_list_for_each_entry(
             &mme_ue->bearer_to_modify_list, bearer, to_modify_node) {
         mme_sess_t *sess = mme_sess_find_by_id(bearer->sess_id);

@@ -2082,6 +2082,7 @@ amf_ue_t *amf_ue_add(ran_ue_t *ran_ue)
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = ran_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ntn_tai_present = ran_ue->nr_ntn_tai_present;
 
     amf_ue->guami = &amf_self()->served_guami[0];
     amf_ue->nas.access_type = OGS_ACCESS_TYPE_3GPP;
@@ -2681,6 +2682,9 @@ static void amf_ue_release_old_context(amf_ue_t *amf_ue, amf_ue_t *old_amf_ue)
      * by exactly one amf_ue at all times.
      */
 
+    if (amf_ue->last_reported_rat_type == OpenAPI_rat_type_NULL)
+        amf_ue->last_reported_rat_type = old_amf_ue->last_reported_rat_type;
+
     ogs_assert(ogs_list_empty(&amf_ue->sess_list));
 
     /* Phase-1 : Change AMF-UE Context in Session Context */
@@ -2802,22 +2806,24 @@ OpenAPI_rat_type_e amf_ue_rat_type(amf_ue_t *amf_ue)
 {
     amf_gnb_t *gnb = NULL;
     ran_ue_t *ran_ue = NULL;
+    OpenAPI_rat_type_e base_rat = OpenAPI_rat_type_NR;
+    bool ntn_tai;
 
+    if (!amf_ue)
+        return OpenAPI_rat_type_NULL;
+
+    ntn_tai = amf_ue->ntn_tai_present;
     ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
-    if (!ran_ue) {
-        ogs_error("[%s] RAN-NG Context has already been removed", amf_ue->suci);
-        return OpenAPI_rat_type_NULL;
+    if (ran_ue) {
+        ntn_tai = ran_ue->nr_ntn_tai_present;
+        gnb = amf_gnb_find_by_id(ran_ue->gnb_id);
+        if (gnb && gnb->rat_type != OpenAPI_rat_type_NULL)
+            base_rat = gnb->rat_type;
     }
 
-    gnb = amf_gnb_find_by_id(ran_ue->gnb_id);
-    if (!gnb) {
-        ogs_error("[%d] gNB has already been removed", ran_ue->gnb_id);
-        return OpenAPI_rat_type_NULL;
-    }
-
-    if (gnb->rat_type == OpenAPI_rat_type_NR) {
+    if (base_rat == OpenAPI_rat_type_NR) {
         switch (ogs_access_orbit(self.ntn.enabled, &self.ntn.satellite_tacs,
-                    amf_ue->nr_tai.tac.v, ran_ue->nr_ntn_tai_present,
+                    amf_ue->nr_tai.tac.v, ntn_tai,
                     self.ntn.orbit)) {
         case OGS_ACCESS_LEO: return OpenAPI_rat_type_NR_LEO;
         case OGS_ACCESS_MEO: return OpenAPI_rat_type_NR_MEO;
@@ -2826,7 +2832,7 @@ OpenAPI_rat_type_e amf_ue_rat_type(amf_ue_t *amf_ue)
         default: break;
         }
     }
-    return gnb->rat_type;
+    return base_rat;
 }
 
 void amf_ue_associate_ran_ue(amf_ue_t *amf_ue, ran_ue_t *ran_ue)

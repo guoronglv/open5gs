@@ -389,7 +389,7 @@ void mme_s11_handle_create_session_response(
      */
     additional_pdn =
         create_action == OGS_GTP_CREATE_IN_UPLINK_NAS_TRANSPORT &&
-        !MME_HAVE_SGW_S1U_PATH(sess) &&
+        !MME_HAVE_SGW_DP_PATH(sess) &&
         mme_sess_count(mme_ue) > 1;
 
     /************************
@@ -831,6 +831,7 @@ void mme_s11_handle_modify_bearer_response(
     int r, rv;
     uint8_t cause_value = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
     uint8_t session_cause = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
+    uint16_t pending_s11u;
     int modify_action = 0;
 
     ogs_pool_id_t mme_ue_id;
@@ -846,7 +847,7 @@ void mme_s11_handle_modify_bearer_response(
      * Check Transaction
      ********************/
     ogs_assert(xact);
-    uint16_t pending_s11u = xact->s11u_ebi_mask;
+    pending_s11u = xact->s11u_ebi_mask;
     modify_action = xact->modify_action;
 
     mme_ue_id = OGS_POINTER_TO_UINT(xact->data);
@@ -955,7 +956,8 @@ void mme_s11_handle_modify_bearer_response(
 
     if (pending_s11u) {
         bool valid = true;
-        for (int i = 0; i < OGS_BEARER_PER_UE; i++) {
+        int i;
+        for (i = 0; i < OGS_BEARER_PER_UE; i++) {
             ogs_gtp2_tlv_bearer_context_t *bc = &rsp->bearer_contexts_modified[i];
             mme_bearer_t *b;
             if (!bc->presence)
@@ -1155,7 +1157,9 @@ void mme_s11_handle_delete_session_response(
 
     } else if (action == OGS_GTP_DELETE_SEND_RELEASE_WITH_UE_CONTEXT_REMOVE) {
         if (mme_sess_count(mme_ue) == 1) /* Last Session */ {
-            if (ECM_IDLE(mme_ue)) {
+            if (!enb_ue)
+                enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+            if (ECM_IDLE(mme_ue) || !enb_ue) {
                 MME_UE_REMOVE_WITH_PAGING_FAIL(mme_ue);
 
                 /* mme_sess_remove() should not be called here
@@ -2064,6 +2068,11 @@ void mme_s11_handle_downlink_data_notification(
         ogs_assert(OGS_OK ==
             mme_gtp_send_downlink_data_notification_ack(
                 bearer, OGS_GTP2_CAUSE_UE_ALREADY_RE_ATTACHED));
+        if (bearer->sgw_s11u_teid && !bearer->enb_s1u_teid &&
+            !bearer->s11u_modifying) {
+            (void)mme_s11u_resume(
+                    enb_ue_find_by_id(mme_ue->enb_ue_id), mme_ue);
+        }
 
         if (cause_value == OGS_GTP2_CAUSE_ERROR_INDICATION_RECEIVED) {
 

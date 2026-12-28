@@ -75,8 +75,24 @@ void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 
     /* MME Explicit Detach, ie: O&M Procedures */
     case MME_DETACH_TYPE_MME_EXPLICIT:
-        ogs_fatal("Not Implemented : MME_DETACH_TYPE_MME_EXPLICIT");
-        ogs_assert_if_reached();
+        ogs_info("[%s] Explicit MME Detach", mme_ue->imsi_bcd);
+        mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
+            OGS_GTP_DELETE_SEND_RELEASE_WITH_UE_CONTEXT_REMOVE);
+        if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
+            mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
+                xact_count) {
+            enb_ue_t *cur_enb_ue = enb_ue ?
+                enb_ue : enb_ue_find_by_id(mme_ue->enb_ue_id);
+            if (cur_enb_ue) {
+                r = s1ap_send_ue_context_release_command(cur_enb_ue,
+                        S1AP_Cause_PR_nas, S1AP_CauseNas_detach,
+                        S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE, 0);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+            } else {
+                mme_ue->ue_context_will_remove = true;
+            }
+        }
         break;
 
     /* HSS Explicit Detach, ie: Subscription Withdrawl Cancel Location
@@ -428,6 +444,15 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             }
         }
         break;
+    case MME_PAGING_TYPE_CIOT_CP_DATA:
+        if (failed == true) {
+            mme_ue->ciot.pending_mt_nidd_len = 0;
+            mme_ue->ciot.pending_mt_nidd_ebi = 0;
+        } else {
+            MME_CLEAR_PAGING_INFO(mme_ue);
+            mme_ntn_ue_on_connected(mme_ue);
+        }
+        break;
     default:
         ogs_fatal("Invalid Paging Type[%d]", mme_ue->paging.type);
         ogs_assert_if_reached();
@@ -527,13 +552,39 @@ void mme_send_tau_accept_and_check_release(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
      * so it can re-establish PDN connectivity after TAU completes.
      */
     if (mme_ue->tracking_area_update_accept_proc ==
-            S1AP_ProcedureCode_id_InitialContextSetup &&
-            ogs_list_count(&mme_ue->sess_list) == 0) {
-        ogs_warn("[%s] No sessions after BCS cleanup; "
-                "downgrade InitialContextSetup to DownlinkNASTransport",
-                mme_ue->imsi_bcd);
-        mme_ue->tracking_area_update_accept_proc =
-            S1AP_ProcedureCode_id_downlinkNASTransport;
+            S1AP_ProcedureCode_id_InitialContextSetup) {
+        mme_sess_t *sess = NULL;
+        mme_bearer_t *bearer = NULL;
+        bool has_s1u_erab = false;
+        bool has_s11u_only = false;
+
+        ogs_list_for_each(&mme_ue->sess_list, sess) {
+            if (sess->ciot_non_ip)
+                continue;
+            ogs_list_for_each(&sess->bearer_list, bearer) {
+                if (OGS_FSM_CHECK(&bearer->sm, esm_state_active) &&
+                    bearer->sgw_s11u_teid && !bearer->sgw_s1u_teid)
+                    has_s11u_only = true;
+                if (OGS_FSM_CHECK(&bearer->sm, esm_state_active) &&
+                    bearer->sgw_s1u_teid &&
+                    (bearer->sgw_s1u_ip.ipv4 || bearer->sgw_s1u_ip.ipv6)) {
+                    has_s1u_erab = true;
+                    break;
+                }
+            }
+            if (has_s1u_erab)
+                break;
+        }
+        if (ogs_list_count(&mme_ue->sess_list) == 0 ||
+            (!has_s1u_erab && has_s11u_only)) {
+            ogs_info("[%s] No active S1-U bearers on TAU; "
+                    "downgrade InitialContextSetup to DownlinkNASTransport",
+                    mme_ue->imsi_bcd);
+            mme_ue->tracking_area_update_accept_proc =
+                S1AP_ProcedureCode_id_downlinkNASTransport;
+            if (has_s11u_only && mme_ue->nas_eps.update.active_flag)
+                (void)mme_s11u_resume(enb_ue, mme_ue);
+        }
     }
 
     r = nas_eps_send_tau_accept(mme_ue,

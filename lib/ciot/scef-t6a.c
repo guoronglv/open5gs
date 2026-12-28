@@ -48,6 +48,13 @@ typedef struct t6a_orbit_item_s {
     ogs_t6a_frame_t frame;
 } t6a_orbit_item_t;
 
+typedef struct t6a_diam_client_s {
+    int fd;
+    bool cer_done;
+    uint8_t rx_buf[8192];
+    size_t rx_len;
+} t6a_diam_client_t;
+
 typedef struct t6a_ctx_s {
     bool initialized;
     ogs_t6a_config_t cfg;
@@ -56,7 +63,7 @@ typedef struct t6a_ctx_s {
     void *cb_user_data;
 
     int fd;
-    int diam_clients[16];
+    t6a_diam_client_t diam_clients[16];
     int num_diam_clients;
     uint32_t diam_hop;
     uint32_t diam_end;
@@ -259,7 +266,7 @@ static t6a_sess_node_t *find_session_locked(uint64_t imsi, uint8_t ebi)
     return NULL;
 }
 
-static void enqueue_orbit_frame_locked(const ogs_t6a_frame_t *frame)
+static bool enqueue_orbit_frame_locked(const ogs_t6a_frame_t *frame)
 {
     uint32_t cap = g_t6a.cfg.max_orbit_queue ? g_t6a.cfg.max_orbit_queue : 4096u;
     t6a_orbit_item_t *item;
@@ -270,16 +277,51 @@ static void enqueue_orbit_frame_locked(const ogs_t6a_frame_t *frame)
             ogs_list_remove(&g_t6a.orbit_queue, oldest);
             ogs_free(oldest);
             g_t6a.orbit_queue_count--;
+            g_t6a.mo_dropped++;
         }
     }
     item = ogs_calloc(1, sizeof(*item));
-    if (!item)
-        return;
+    if (!item) {
+        g_t6a.mo_dropped++;
+        return false;
+    }
     item->frame = *frame;
     ogs_list_add(&g_t6a.orbit_queue, item);
     g_t6a.orbit_queue_count++;
     g_t6a.orbit_total_queued++;
+    return true;
 }
+
+#if !defined(_WIN32)
+#ifdef MSG_NOSIGNAL
+#define T6A_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define T6A_SEND_FLAGS 0
+#endif
+
+static bool send_all_nonblock(int fd, const uint8_t *buf, size_t len)
+{
+    size_t off = 0;
+    int spins = 0;
+
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, T6A_SEND_FLAGS);
+        if (n > 0) {
+            off += (size_t)n;
+            spins = 0;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && spins < 50) {
+            spins++;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+#endif
 
 static bool transmit_raw_to_peer_locked(const ogs_t6a_frame_t *frame)
 {
@@ -327,8 +369,9 @@ static bool transmit_raw_to_peer_locked(const ogs_t6a_frame_t *frame)
         }
 
         for (i = 0; i < g_t6a.num_diam_clients; i++) {
-            if (g_t6a.diam_clients[i] >= 0 &&
-                send(g_t6a.diam_clients[i], dbuf, off, 0) == (ssize_t)off) {
+            if (g_t6a.diam_clients[i].fd >= 0 &&
+                g_t6a.diam_clients[i].cer_done &&
+                send_all_nonblock(g_t6a.diam_clients[i].fd, dbuf, off)) {
                 any_sent = true;
                 g_t6a.diam_tx_count++;
             }
@@ -370,7 +413,7 @@ int ogs_scef_t6a_init(
     memset(&g_t6a, 0, sizeof(g_t6a));
     g_t6a.fd = -1;
     for (i = 0; i < 16; i++)
-        g_t6a.diam_clients[i] = -1;
+        g_t6a.diam_clients[i].fd = -1;
     g_t6a.diam_hop = 1;
     g_t6a.diam_end = 1;
 
@@ -445,8 +488,10 @@ void ogs_scef_t6a_final(void)
         g_t6a.fd = -1;
     }
     for (i = 0; i < g_t6a.num_diam_clients; i++) {
-        if (g_t6a.diam_clients[i] >= 0)
-            close(g_t6a.diam_clients[i]);
+        if (g_t6a.diam_clients[i].fd >= 0) {
+            close(g_t6a.diam_clients[i].fd);
+            g_t6a.diam_clients[i].fd = -1;
+        }
     }
 #else
     (void)i;
@@ -543,8 +588,14 @@ bool ogs_scef_t6a_send_mo_data(
     bool sent;
 
     if (!g_t6a.initialized || !g_t6a.cfg.enable ||
-        !data || len == 0 || len > sizeof(mod.payload))
+        !data || len == 0 || len > sizeof(mod.payload)) {
+        if (g_t6a.initialized && g_t6a.cfg.enable) {
+            ogs_thread_mutex_lock(&g_t6a.mutex);
+            g_t6a.mo_dropped++;
+            ogs_thread_mutex_unlock(&g_t6a.mutex);
+        }
         return false;
+    }
 
     ogs_thread_mutex_lock(&g_t6a.mutex);
     node = find_session_locked(imsi, ebi);
@@ -557,9 +608,6 @@ bool ogs_scef_t6a_send_mo_data(
             ogs_list_add(&g_t6a.sessions, node);
         }
     }
-    if (node)
-        node->mo_pkts++;
-    g_t6a.mo_packets++;
 
     memset(&mod, 0, sizeof(mod));
     mod.msg_type = OGS_T6A_MSG_MO_DATA_REQ;
@@ -572,8 +620,14 @@ bool ogs_scef_t6a_send_mo_data(
 
     sent = transmit_raw_to_peer_locked(&mod);
     if (!sent && g_t6a.cfg.store_and_forward) {
-        enqueue_orbit_frame_locked(&mod);
-        sent = true;
+        sent = enqueue_orbit_frame_locked(&mod);
+    }
+    if (sent) {
+        if (node)
+            node->mo_pkts++;
+        g_t6a.mo_packets++;
+    } else if (!g_t6a.cfg.store_and_forward) {
+        g_t6a.mo_dropped++;
     }
     ogs_thread_mutex_unlock(&g_t6a.mutex);
     return sent;
@@ -649,6 +703,7 @@ bool ogs_scef_t6a_handle_rx_datagram(
         ans.action_or_cause = OGS_T6A_CAUSE_SESSION_NOT_FOUND;
 
         ogs_thread_mutex_lock(&g_t6a.mutex);
+        g_t6a.mt_packets++;
         sess = find_session_locked(rx.imsi, target_ebi);
         if (sess) {
             target_ebi = sess->ebi;
@@ -676,14 +731,15 @@ bool ogs_scef_t6a_handle_rx_datagram(
 }
 
 #if !defined(_WIN32)
-static void handle_diam_packet(int client_fd, const uint8_t *pkt, size_t len)
+static void handle_diam_packet(
+        t6a_diam_client_t *cli, const uint8_t *pkt, size_t len)
 {
     uint8_t flags;
     uint32_t cmd, hop, end_id;
     uint8_t resp[1024];
     size_t off = 20;
 
-    if (len < 20 || pkt[0] != 1)
+    if (!cli || len < 20 || pkt[0] != 1)
         return;
 
     g_t6a.diam_rx_count++;
@@ -707,8 +763,11 @@ static void handle_diam_packet(int client_fd, const uint8_t *pkt, size_t len)
         off = diam_append_str(resp, sizeof(resp), off,
                 DIAM_AVP_PRODUCT_NAME, 0x40, 0, "open5gs-ntnd");
         diam_finalize_msg(resp, off, 0x00, OGS_DIAM_CMD_CER, 0, hop, end_id);
-        (void)send(client_fd, resp, off, 0);
-        /* Newly connected ground SCEF peer: flush any LEO buffered MO NIDD */
+        (void)send_all_nonblock(cli->fd, resp, off);
+        ogs_thread_mutex_lock(&g_t6a.mutex);
+        cli->cer_done = true;
+        ogs_thread_mutex_unlock(&g_t6a.mutex);
+        /* Newly authenticated ground SCEF peer: flush buffered LEO MO NIDD */
         ogs_scef_t6a_flush_orbit_queue();
         return;
     }
@@ -721,7 +780,7 @@ static void handle_diam_packet(int client_fd, const uint8_t *pkt, size_t len)
         off = diam_append_str(resp, sizeof(resp), off,
                 DIAM_AVP_ORIGIN_REALM, 0x40, 0, g_t6a.cfg.origin_realm);
         diam_finalize_msg(resp, off, 0x00, OGS_DIAM_CMD_DWR, 0, hop, end_id);
-        (void)send(client_fd, resp, off, 0);
+        (void)send_all_nonblock(cli->fd, resp, off);
         return;
     }
 
@@ -733,6 +792,9 @@ static void handle_diam_packet(int client_fd, const uint8_t *pkt, size_t len)
         size_t nidd_len = 0;
         char sid[192] = {0};
         uint32_t res_code = 5012u;
+
+        if (!cli->cer_done)
+            return;
 
         while (pos + 8 <= len) {
             uint32_t code = get_u32(pkt + pos);
@@ -809,7 +871,7 @@ static void handle_diam_packet(int client_fd, const uint8_t *pkt, size_t len)
                 DIAM_AVP_ORIGIN_REALM, 0x40, 0, g_t6a.cfg.origin_realm);
         diam_finalize_msg(resp, off, 0x00, OGS_DIAM_CMD_TDR,
                 OGS_DIAM_APP_T6A, hop, end_id);
-        (void)send(client_fd, resp, off, 0);
+        (void)send_all_nonblock(cli->fd, resp, off);
     }
 }
 #endif
@@ -826,52 +888,102 @@ bool ogs_scef_t6a_poll(void)
         while (g_t6a.num_diam_clients < 16) {
             int cfd = accept(g_t6a.fd, NULL, NULL);
             int fl;
+            t6a_diam_client_t *cli;
             if (cfd < 0)
                 break;
             fl = fcntl(cfd, F_GETFL, 0);
             if (fl >= 0)
                 fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
-            g_t6a.diam_clients[g_t6a.num_diam_clients++] = cfd;
+            cli = &g_t6a.diam_clients[g_t6a.num_diam_clients++];
+            cli->fd = cfd;
+            cli->cer_done = false;
+            cli->rx_len = 0;
         }
         for (i = 0; i < g_t6a.num_diam_clients; ) {
-            uint8_t buf[4096];
-            ssize_t n = recv(g_t6a.diam_clients[i], buf, sizeof(buf), 0);
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                close(g_t6a.diam_clients[i]);
-                g_t6a.diam_clients[i] =
-                    g_t6a.diam_clients[--g_t6a.num_diam_clients];
-                continue;
+            t6a_diam_client_t *cli = &g_t6a.diam_clients[i];
+            ssize_t n;
+            size_t off = 0;
+            bool drop = false;
+
+            if (cli->rx_len >= sizeof(cli->rx_buf)) {
+                drop = true;
+            } else {
+                n = recv(cli->fd, cli->rx_buf + cli->rx_len,
+                        sizeof(cli->rx_buf) - cli->rx_len, 0);
+                if (n == 0 || (n < 0 && errno != EAGAIN &&
+                               errno != EWOULDBLOCK && errno != EINTR)) {
+                    drop = true;
+                } else if (n > 0) {
+                    cli->rx_len += (size_t)n;
+                }
             }
-            if (n >= 20) {
-                size_t off = 0;
-                while (off + 20 <= (size_t)n) {
-                    uint32_t mlen = get_u24(buf + off + 1);
-                    if (buf[off] != 1 || mlen < 20 || off + mlen > (size_t)n)
+
+            if (!drop && cli->rx_len >= 20) {
+                while (off + 20 <= cli->rx_len) {
+                    uint8_t ver = cli->rx_buf[off];
+                    uint32_t mlen = get_u24(cli->rx_buf + off + 1);
+                    if (ver != 1 || mlen < 20 || mlen > sizeof(cli->rx_buf)) {
+                        drop = true;
                         break;
-                    handle_diam_packet(g_t6a.diam_clients[i], buf + off, mlen);
+                    }
+                    if (off + mlen > cli->rx_len)
+                        break;
+                    handle_diam_packet(cli, cli->rx_buf + off, mlen);
                     off += mlen;
                     any = true;
                 }
+                if (!drop && off > 0) {
+                    if (off < cli->rx_len)
+                        memmove(cli->rx_buf, cli->rx_buf + off,
+                                cli->rx_len - off);
+                    cli->rx_len -= off;
+                }
+            }
+
+            if (drop) {
+                close(cli->fd);
+                g_t6a.diam_clients[i] =
+                    g_t6a.diam_clients[--g_t6a.num_diam_clients];
+                g_t6a.diam_clients[g_t6a.num_diam_clients].fd = -1;
+                g_t6a.diam_clients[g_t6a.num_diam_clients].cer_done = false;
+                g_t6a.diam_clients[g_t6a.num_diam_clients].rx_len = 0;
+                continue;
             }
             i++;
         }
         return any;
     } else {
-        uint8_t buf[4096], rep[512];
-        size_t rep_len = 0;
-        struct sockaddr_in peer;
-        socklen_t plen = sizeof(peer);
-        ssize_t n = recvfrom(g_t6a.fd, buf, sizeof(buf), 0,
-                (struct sockaddr *)&peer, &plen);
-        if (n > 0) {
+        int pkt_idx;
+        struct in_addr expected_peer;
+        bool check_peer = false;
+
+        if (g_t6a.cfg.peer_addr[0] &&
+            strcmp(g_t6a.cfg.peer_addr, "0.0.0.0") != 0 &&
+            inet_pton(AF_INET, g_t6a.cfg.peer_addr, &expected_peer) == 1 &&
+            expected_peer.s_addr != htonl(INADDR_ANY)) {
+            check_peer = true;
+        }
+
+        for (pkt_idx = 0; pkt_idx < 64; pkt_idx++) {
+            uint8_t buf[4096], rep[512];
+            size_t rep_len = 0;
+            struct sockaddr_in peer;
+            socklen_t plen = sizeof(peer);
+            ssize_t n = recvfrom(g_t6a.fd, buf, sizeof(buf), 0,
+                    (struct sockaddr *)&peer, &plen);
+            if (n <= 0)
+                break;
+            if (check_peer && peer.sin_addr.s_addr != expected_peer.s_addr)
+                continue;
+            any = true;
             if (ogs_scef_t6a_handle_rx_datagram(
                     buf, (size_t)n, rep, sizeof(rep), &rep_len) &&
                 rep_len > 0) {
                 (void)sendto(g_t6a.fd, rep, rep_len, 0,
                         (const struct sockaddr *)&peer, plen);
             }
-            return true;
         }
+        return any;
     }
 #endif
     return false;
@@ -886,11 +998,10 @@ void ogs_scef_t6a_get_stats(ogs_t6a_stats_t *out_stats)
         return;
 
     ogs_thread_mutex_lock(&g_t6a.mutex);
-    out_stats->mo_packets = g_t6a.mo_packets + g_t6a.diam_tx_count;
-    out_stats->mt_packets = g_t6a.mt_packets + g_t6a.diam_rx_count;
+    out_stats->mo_packets = g_t6a.mo_packets;
+    out_stats->mt_packets = g_t6a.mt_packets;
     out_stats->mo_dropped = g_t6a.mo_dropped;
-    out_stats->orbit_queued =
-        g_t6a.orbit_total_queued + (uint64_t)g_t6a.orbit_queue_count;
+    out_stats->orbit_queued = (uint64_t)g_t6a.orbit_queue_count;
     out_stats->orbit_flushed = g_t6a.orbit_total_flushed;
     ogs_thread_mutex_unlock(&g_t6a.mutex);
 }

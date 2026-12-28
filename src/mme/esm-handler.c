@@ -119,8 +119,6 @@ int esm_handle_pdn_connectivity_request(
     } else if (req->request_type.type == OGS_NAS_EPS_PDN_TYPE_NON_IP &&
                mme_self()->ntn.t6a.enable) {
         sess->ciot_non_ip = true;
-        mme_ue->ciot.is_non_ip = true;
-        mme_ue->ciot.cp_ciot_preferred = true;
     } else {
         /* NOT-allowed PDN Type */
         r = nas_eps_send_pdn_connectivity_reject(
@@ -246,12 +244,6 @@ int esm_handle_pdn_connectivity_request(
             return OGS_ERROR;
         }
 
-        if (sess->ciot_non_ip) {
-            uint64_t imsi_u64 = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
-            ogs_scef_t6a_establish_session(
-                    imsi_u64, bearer->ebi, sess->session->name);
-        }
-
         /*
          * The PDN Type of the Default APN has not been validated
          * against the UE requested PDN Type. Check it here before
@@ -266,6 +258,13 @@ int esm_handle_pdn_connectivity_request(
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             return OGS_ERROR;
+        }
+
+        if (sess->ciot_non_ip) {
+            uint64_t imsi_u64 = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
+            mme_ue->ciot.is_non_ip = true;
+            ogs_scef_t6a_establish_session(
+                    imsi_u64, bearer->ebi, sess->session->name);
         }
 
         default_bearer = mme_default_bearer_in_sess(sess);
@@ -353,15 +352,6 @@ int esm_handle_information_response(
             return OGS_ERROR;
         }
 
-        if (sess->ciot_non_ip) {
-            uint64_t imsi_u64 = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
-            mme_bearer_t *default_bearer = mme_default_bearer_in_sess(sess);
-            if (!default_bearer)
-                return OGS_NOTFOUND;
-            ogs_scef_t6a_establish_session(
-                    imsi_u64, default_bearer->ebi, sess->session->name);
-        }
-
         esm_cause = esm_check_pdn_type(sess);
         if (esm_cause) {
             r = nas_eps_send_pdn_connectivity_reject(
@@ -369,6 +359,16 @@ int esm_handle_information_response(
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             return OGS_ERROR;
+        }
+
+        if (sess->ciot_non_ip) {
+            uint64_t imsi_u64 = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
+            mme_bearer_t *default_bearer = mme_default_bearer_in_sess(sess);
+            if (!default_bearer)
+                return OGS_NOTFOUND;
+            mme_ue->ciot.is_non_ip = true;
+            ogs_scef_t6a_establish_session(
+                    imsi_u64, default_bearer->ebi, sess->session->name);
         }
 
         if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {

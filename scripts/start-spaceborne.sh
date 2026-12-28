@@ -24,6 +24,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -d "${ROOT_DIR}/lib" ]]; then
+    export LD_LIBRARY_PATH="${ROOT_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build}"
 DATA_DIR="${DATA_DIR:-${ROOT_DIR}/data}"
 LOG_DIR="${LOG_DIR:-${ROOT_DIR}/logs}"
@@ -52,12 +55,12 @@ case "${PROFILE}" in
     4g)
         CFG_FILE="${CFG_FILE:-${ROOT_DIR}/configs/ntn/ground-gateway-leo-4g.yaml}"
         DAEMONS=("${NF_EPC[@]}")
-        [[ "${IMS_REQUESTED}" == "1" ]] && START_IMS=1
+        if [[ "${IMS_REQUESTED}" == "1" ]]; then START_IMS=1; fi
         ;;
     iot)
         CFG_FILE="${CFG_FILE:-${ROOT_DIR}/configs/ntn/ground-gateway-leo-iot.yaml}"
         DAEMONS=("${NF_EPC[@]}")
-        [[ "${IMS_REQUESTED}" == "1" ]] && START_IMS=1
+        if [[ "${IMS_REQUESTED}" == "1" ]]; then START_IMS=1; fi
         ;;
     ntn)
         CFG_FILE="${CFG_FILE:-${ROOT_DIR}/configs/ntn/spaceborne-leo.yaml}"
@@ -93,7 +96,9 @@ if [[ "${START_IMS}" == "1" ]]; then
     IMS_DB="${DATA_DIR}/ims_usrloc.db"
     if [[ ! -s "${IMS_DB}" ]] && command -v sqlite3 >/dev/null 2>&1; then
         for sql in standard-create.sql usrloc-create.sql; do
-            [[ -f "/usr/share/kamailio/db_sqlite/${sql}" ]] && sqlite3 "${IMS_DB}" < "/usr/share/kamailio/db_sqlite/${sql}"
+            if [[ -f "/usr/share/kamailio/db_sqlite/${sql}" ]]; then
+                sqlite3 "${IMS_DB}" < "/usr/share/kamailio/db_sqlite/${sql}"
+            fi
         done
     fi
 fi
@@ -189,7 +194,7 @@ start_web() {
     fi
     NTN_LAUNCHER_PID=$$ NTN_TEMPLATE="${CFG_FILE}" NTN_ROOT="${ROOT_DIR}" \
     EPC_WEB_SNAPSHOT=/tmp/srsepc/status.tsv AMF_WEB_SNAPSHOT=/tmp/srsepc/status-amf.tsv \
-    EPC_ADMIN_URL=http://127.0.0.1:9091 AMF_ADMIN_URL=http://127.0.0.1:9092 \
+    AMF_ADMIN_URL="${AMF_ADMIN_URL:-http://127.0.0.1:9092}" \
         python3 "${ROOT_DIR}/web/server.py" "${web_args[@]}" >>"${LOG_DIR}/web.log" 2>&1 &
     PIDS["web"]=$!
     local lan_ip
@@ -214,7 +219,26 @@ reload_core() {
 
 shutdown_all() {
     echo "[NTN] Stopping..."
-    kill "${PIDS[@]}" 2>/dev/null || true
+    if [[ -n "${SLEEP_PID:-}" ]]; then
+        kill "${SLEEP_PID}" 2>/dev/null || true
+    fi
+    if [[ ${#PIDS[@]} -gt 0 ]]; then
+        kill -TERM "${PIDS[@]}" 2>/dev/null || true
+        local i alive p
+        for i in $(seq 1 40); do
+            alive=0
+            for p in "${PIDS[@]}"; do
+                if [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; then
+                    alive=1
+                    break
+                fi
+            done
+            if [[ ${alive} -eq 0 ]]; then
+                break
+            fi
+            sleep 0.1
+        done
+    fi
     exit 0
 }
 

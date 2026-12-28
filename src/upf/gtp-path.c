@@ -913,6 +913,11 @@ static void _gtpv1_u_recv_one(ogs_socket_t fd, ogs_sock_t *sock, ogs_pkbuf_t *pk
                     dl_pdr = dl_fallback_pdr;
 
                 if (dl_pdr) {
+                    if (!upf_ntn_police_sess(dst_sess, pkbuf->len, false)) {
+                        ogs_pkbuf_free(pkbuf);
+                        return;
+                    }
+
                     /* Increment dl octets + pkts */
                     for (i = 0; i < dl_pdr->num_of_urr; i++)
                         upf_sess_urr_acc_add(

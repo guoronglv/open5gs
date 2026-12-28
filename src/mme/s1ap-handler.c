@@ -1137,6 +1137,8 @@ static void apply_enb_s1u_endpoint(
 {
     mme_bearer_t *bearer = endpoint->bearer;
 
+    if (bearer->sgw_s1u_teid)
+        mme_s11u_remove(bearer);
     bearer->enb_s1u_teid = endpoint->teid;
     bearer->enb_s1u_ip = endpoint->ip;
 
@@ -2578,8 +2580,11 @@ void s1ap_handle_ue_context_release_action(enb_ue_t *enb_ue)
          * detach timer such that the sum of the timer values is greater than
          * timer T3346.
          */
-            ogs_timer_start(mme_ue->t_mobile_reachable.timer,
-                ogs_time_from_sec(mme_self()->time.t3412.value + 240));
+        {
+            ogs_time_t dur = mme_ntn_mobile_reachable_duration(mme_ue);
+            if (dur > 0)
+                ogs_timer_start(mme_ue->t_mobile_reachable.timer, dur);
+        }
         }
     }
 

@@ -67,9 +67,9 @@ typedef struct mme_ntn_cfg_s {
 typedef struct mme_ue_ciot_s {
     bool cp_ciot_preferred;
     bool up_context_suspended;
+    uint32_t suspended_mme_ue_s1ap_id;
     uint8_t access_rat;
     bool is_non_ip;
-
 
     bool coarse_location_requested;
     bool coverage_extended;
@@ -80,7 +80,11 @@ typedef struct mme_ue_ciot_s {
     ogs_time_t psm_unreachable_from_us;
     ogs_psm_edrx_grant_t psm_grant;
 
-    ogs_cp_rohc_engine_t rohc;
+    uint8_t pending_mt_nidd[2048];
+    uint16_t pending_mt_nidd_len;
+    uint8_t pending_mt_nidd_ebi;
+
+    ogs_cp_rohc_engine_t rohc_by_ebi[16];
     ogs_ciot_rate_limiter_t splmn_rl;
     ogs_ciot_rate_limiter_t apn_rl;
 
@@ -101,6 +105,9 @@ void mme_ntn_admin_poll(void);
 
 void mme_ntn_ue_init(struct mme_ue_s *mme_ue);
 void mme_ntn_ue_cleanup(struct mme_ue_s *mme_ue);
+ogs_time_t mme_ntn_mobile_reachable_duration(const struct mme_ue_s *mme_ue);
+ogs_cp_rohc_engine_t *mme_ntn_rohc_for_ebi(
+        struct mme_ue_s *mme_ue, uint8_t ebi);
 
 /* GTPv2-C Satellite NB-IoT RAT Type selection */
 uint8_t mme_ntn_select_gtp2_rat_type(const struct mme_ue_s *mme_ue);

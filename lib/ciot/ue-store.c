@@ -52,9 +52,13 @@ bool ogs_ue_store_save(
     size_t body_len, total_len, off = 0;
     uint8_t *buf;
     uint32_t crc;
-    int fd;
+    int fd, sn;
 
     if (!path || !path[0] || (count > 0 && !records) || count > 131072)
+        return false;
+
+    sn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (sn < 0 || (size_t)sn >= sizeof(tmp_path))
         return false;
 
     memcpy(hdr.magic, kSnapshotMagic, 8);
@@ -77,7 +81,6 @@ bool ogs_ue_store_save(
     crc = ogs_ue_store_crc32(buf, body_len);
     memcpy(buf + body_len, &crc, sizeof(crc));
 
-    ogs_snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         ogs_free(buf);
@@ -97,14 +100,6 @@ bool ogs_ue_store_save(
         off += (size_t)n;
     }
     ogs_free(buf);
-
-#if !defined(_WIN32)
-    if (fsync(fd) != 0) {
-        close(fd);
-        unlink(tmp_path);
-        return false;
-    }
-#endif
     close(fd);
 
     if (rename(tmp_path, path) != 0) {
@@ -205,18 +200,20 @@ uint32_t ogs_ciot_decode_gprs_timer2_s(uint8_t ie_val)
     uint8_t unit = (ie_val >> 5) & 0x07;
     uint32_t val = ie_val & 0x1F;
     switch (unit) {
-    case 0: return val * 2u;          /* 2 seconds */
-    case 1: return val * 60u;         /* 1 minute */
-    case 2: return val * 360u;        /* decihours (6 min) */
-    case 7: return 0u;                /* deactivated */
+    case 0: return val * 2u;                  /* 2 seconds (0x00 -> 0s) */
+    case 1: return val * 60u;                 /* 1 minute */
+    case 2: return val * 360u;                /* decihours (6 min) */
+    case 7: return OGS_CIOT_TIMER_DEACTIVATED;/* deactivated (0xE0..0xFF) */
     default: return val * 60u;
     }
 }
 
 uint8_t ogs_ciot_encode_gprs_timer2_s(uint32_t seconds)
 {
-    if (seconds == 0)
+    if (seconds == OGS_CIOT_TIMER_DEACTIVATED)
         return 0xE0; /* deactivated */
+    if (seconds == 0)
+        return 0x00; /* unit 0 (2s), value 0 = 0 seconds active time */
     if (seconds <= 62)
         return (uint8_t)((0u << 5) | ((seconds + 1) / 2));
     if (seconds <= 31 * 60)
@@ -245,7 +242,7 @@ uint32_t ogs_ciot_decode_gprs_timer3_s(uint8_t ie_val)
 
 uint8_t ogs_ciot_encode_gprs_timer3_s(uint32_t seconds)
 {
-    if (seconds == 0)
+    if (seconds == 0 || seconds == OGS_CIOT_TIMER_DEACTIVATED)
         return 0xE0;
     if (seconds <= 62)
         return (uint8_t)((3u << 5) | ((seconds + 1) / 2));
@@ -259,7 +256,9 @@ uint8_t ogs_ciot_encode_gprs_timer3_s(uint32_t seconds)
         return (uint8_t)((1u << 5) | ((seconds + 3599) / 3600));
     if (seconds <= 31 * 36000)
         return (uint8_t)((2u << 5) | ((seconds + 35999) / 36000));
-    return (uint8_t)((2u << 5) | 31u);
+    if (seconds <= 31u * 1152000u)
+        return (uint8_t)((6u << 5) | ((seconds + 1151999u) / 1152000u));
+    return (uint8_t)((6u << 5) | 31u);
 }
 
 void ogs_ciot_negotiate_psm_edrx(
@@ -277,27 +276,33 @@ void ogs_ciot_negotiate_psm_edrx(
 
     if (cfg->psm_enable && req_t3324_present) {
         uint32_t t3324 = ogs_ciot_decode_gprs_timer2_s(req_t3324_ie);
-        uint32_t max_act = cfg->psm_max_t3324_s ? cfg->psm_max_t3324_s : 60u;
-        uint32_t t3412_ext = req_t3412_ext_present ?
-            ogs_ciot_decode_gprs_timer3_s(req_t3412_ext_ie) : 3600u;
-        uint32_t min_tau = cfg->psm_min_t3412_ext_s ?
-            cfg->psm_min_t3412_ext_s : 600u;
-        uint32_t max_tau = cfg->psm_max_t3412_ext_s ?
-            cfg->psm_max_t3412_ext_s : 86400u;
+        if (t3324 == OGS_CIOT_TIMER_DEACTIVATED) {
+            out_grant->psm_granted = false;
+            out_grant->t3324_ie = 0xE0;
+        } else {
+            uint32_t max_act = cfg->psm_max_t3324_s ? cfg->psm_max_t3324_s : 60u;
+            uint32_t t3412_ext = req_t3412_ext_present ?
+                ogs_ciot_decode_gprs_timer3_s(req_t3412_ext_ie) : 3600u;
+            uint32_t min_tau = cfg->psm_min_t3412_ext_s ?
+                cfg->psm_min_t3412_ext_s : 600u;
+            uint32_t max_tau = cfg->psm_max_t3412_ext_s ?
+                cfg->psm_max_t3412_ext_s : 86400u;
 
-        if (t3324 > max_act)
-            t3324 = max_act;
-        if (t3412_ext < min_tau)
-            t3412_ext = min_tau;
-        if (t3412_ext > max_tau)
-            t3412_ext = max_tau;
+            if (t3324 > max_act)
+                t3324 = max_act;
+            if (t3412_ext < min_tau)
+                t3412_ext = min_tau;
+            if (t3412_ext > max_tau)
+                t3412_ext = max_tau;
 
-        out_grant->psm_granted = true;
-        out_grant->t3324_ie = ogs_ciot_encode_gprs_timer2_s(t3324);
-        out_grant->t3324_s = ogs_ciot_decode_gprs_timer2_s(out_grant->t3324_ie);
-        out_grant->t3412_ext_ie = ogs_ciot_encode_gprs_timer3_s(t3412_ext);
-        out_grant->t3412_ext_s =
-            ogs_ciot_decode_gprs_timer3_s(out_grant->t3412_ext_ie);
+            out_grant->psm_granted = true;
+            out_grant->t3324_ie = ogs_ciot_encode_gprs_timer2_s(t3324);
+            out_grant->t3324_s =
+                ogs_ciot_decode_gprs_timer2_s(out_grant->t3324_ie);
+            out_grant->t3412_ext_ie = ogs_ciot_encode_gprs_timer3_s(t3412_ext);
+            out_grant->t3412_ext_s =
+                ogs_ciot_decode_gprs_timer3_s(out_grant->t3412_ext_ie);
+        }
     }
 
     if (cfg->edrx_enable && req_edrx_present) {
@@ -306,8 +311,6 @@ void ogs_ciot_negotiate_psm_edrx(
         uint8_t max_cyc = cfg->edrx_max_cycle_idx ? cfg->edrx_max_cycle_idx : 13u;
         uint8_t max_ptw = cfg->edrx_max_ptw_idx ? cfg->edrx_max_ptw_idx : 15u;
 
-        if (cyc < 2u)
-            cyc = 2u; /* NB-IoT eDRX cycles start at index 2 (20.48s) */
         if (cyc > max_cyc)
             cyc = max_cyc;
         if (ptw > max_ptw)

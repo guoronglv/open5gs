@@ -93,10 +93,10 @@ void amf_terminate(void)
     /* Wait for the worker's SBI grace period before closing SBI. */
     ogs_thread_destroy(thread);
 
+    amf_sbi_close();
+
     amf_ntn_admin_close();
     amf_ntn_sms_close();
-
-    amf_sbi_close();
 
     ogs_metrics_context_close(ogs_metrics_self());
 

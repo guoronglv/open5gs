@@ -23,23 +23,21 @@ subdir('crypt')
 subdir('sctp')
 subdir('ntn')
 subdir('unit')
-if libmongoc_dep.found()
-    subdir('af')
-    subdir('common')
-    subdir('app')
-    subdir('eir')
-    subdir('mongodb')
-    subdir('registration')
-    subdir('vonr')
-    subdir('slice')
-    subdir('attach')
-    subdir('volte')
-    subdir('csfb')
-    subdir('310014')
-    subdir('handover')
-    subdir('non3gpp')
-    subdir('transfer')
-endif
+subdir('af')
+subdir('common')
+subdir('app')
+subdir('registration')
+subdir('vonr')
+subdir('slice')
+subdir('attach')
+subdir('volte')
+subdir('csfb')
+subdir('310014')
+subdir('handover')
+subdir('non3gpp')
+subdir('transfer')
+subdir('eir')
+subdir('mongodb')
 
 foreach integration_test : integration_tests
     if meson.version().version_compare('>=0.46.0')
@@ -47,11 +45,13 @@ foreach integration_test : integration_tests
             args : integration_test[2],
             suite : integration_test[3],
             depends : integration_test[4],
+            timeout : 180,
             is_parallel : false)
     else
         test(integration_test[0], integration_test[1],
             args : integration_test[2],
             suite : integration_test[3],
+            timeout : 180,
             is_parallel : false)
     endif
 endforeach

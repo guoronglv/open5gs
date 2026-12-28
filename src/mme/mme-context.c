@@ -4842,8 +4842,10 @@ static void mme_ue_move_sessions(mme_ue_t *mme_ue, mme_ue_t *old_mme_ue)
             old_mme_ue->id, mme_ue->id,
             old_mme_ue->ebi_bitmap, mme_ue->ebi_bitmap,
             mme_ue->imsi_bcd);
+    mme_s11u_abort(old_mme_ue);
     ogs_list_for_each(&old_mme_ue->sess_list, old_sess) {
         ogs_list_for_each(&old_sess->bearer_list, old_bearer) {
+            old_bearer->s11u_modifying = false;
             old_bearer->mme_ue_id = mme_ue->id;
 
             if (mme_ebi_reserve(mme_ue, old_bearer->ebi) == OGS_OK)
@@ -5421,12 +5423,35 @@ mme_sess_t *mme_sess_add(mme_ue_t *mme_ue, uint8_t pti)
 void mme_sess_remove(mme_sess_t *sess)
 {
     mme_ue_t *mme_ue = NULL;
+    bool was_non_ip;
 
     ogs_assert(sess);
     mme_ue = mme_ue_find_by_id(sess->mme_ue_id);
     ogs_assert(mme_ue);
 
+    was_non_ip = sess->ciot_non_ip;
+    if (was_non_ip && MME_UE_HAVE_IMSI(mme_ue)) {
+        uint64_t imsi = (uint64_t)strtoull(mme_ue->imsi_bcd, NULL, 10);
+        mme_bearer_t *def_bearer = mme_default_bearer_in_sess(sess);
+        if (imsi != 0) {
+            ogs_scef_t6a_release_session(
+                    imsi, def_bearer ? def_bearer->ebi : 0);
+        }
+    }
+
     ogs_list_remove(&mme_ue->sess_list, sess);
+
+    if (was_non_ip) {
+        mme_sess_t *rem = NULL;
+        bool still_non_ip = false;
+        ogs_list_for_each(&mme_ue->sess_list, rem) {
+            if (rem->ciot_non_ip) {
+                still_non_ip = true;
+                break;
+            }
+        }
+        mme_ue->ciot.is_non_ip = still_non_ip;
+    }
 
     mme_bearer_remove_all(sess);
 
